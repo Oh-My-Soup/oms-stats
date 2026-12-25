@@ -229,7 +229,12 @@ fn estimates_exact_usd_cost_using_oms_model_catalog_pricing() {
     let priced_model = catalog
         .models()
         .iter()
-        .find(|mdl| !mdl.pricing.is_zero_cost() && mdl.context_window_tokens > 0)
+        .find(|mdl| {
+            mdl.pricing
+                .as_ref()
+                .is_some_and(|pricing| !pricing.is_zero_cost())
+                && mdl.context_window_tokens > 0
+        })
         .expect("bundled catalog should have at least one priced model");
 
     let estimate = tok

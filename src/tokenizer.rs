@@ -372,6 +372,12 @@ impl OfflineTokenizer {
                 ))
             })?;
 
+        let pricing = catalog_model.pricing.as_ref().ok_or_else(|| {
+            StatsError::catalog(format!(
+                "model `{}/{}` has no pricing metadata in bundled catalog",
+                catalog_model.provider, catalog_model.id
+            ))
+        })?;
         let encoding = TokenEncoding::for_model(&catalog_model.provider, &catalog_model.id);
         self.estimate_cost_with_pricing(CustomCostEstimateRequest {
             provider: &catalog_model.provider,
@@ -379,7 +385,7 @@ impl OfflineTokenizer {
             encoding,
             input_tokens,
             output_tokens,
-            pricing: &catalog_model.pricing,
+            pricing,
             context_window_tokens: Some(catalog_model.context_window_tokens),
         })
     }
@@ -403,6 +409,12 @@ impl OfflineTokenizer {
                 ))
             })?;
 
+        let pricing = catalog_model.pricing.as_ref().ok_or_else(|| {
+            StatsError::catalog(format!(
+                "model `{}/{}` has no pricing metadata in bundled catalog",
+                catalog_model.provider, catalog_model.id
+            ))
+        })?;
         let encoding = TokenEncoding::for_model(&catalog_model.provider, &catalog_model.id);
         let input_tokens = self.count_str(text, encoding)?;
         self.estimate_cost_with_pricing(CustomCostEstimateRequest {
@@ -411,7 +423,7 @@ impl OfflineTokenizer {
             encoding,
             input_tokens,
             output_tokens: expected_output_tokens,
-            pricing: &catalog_model.pricing,
+            pricing,
             context_window_tokens: Some(catalog_model.context_window_tokens),
         })
     }

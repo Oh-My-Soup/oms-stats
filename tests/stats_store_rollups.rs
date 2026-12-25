@@ -55,7 +55,13 @@ fn ingest_idempotent_upserts_and_materializes_cross_session_rollups() {
     let sonnet = catalog
         .models()
         .iter()
-        .find(|mdl| mdl.provider == "anthropic" && !mdl.pricing.is_zero_cost())
+        .find(|mdl| {
+            mdl.provider == "anthropic"
+                && mdl
+                    .pricing
+                    .as_ref()
+                    .is_some_and(|pricing| !pricing.is_zero_cost())
+        })
         .expect("bundled catalog must include a priced anthropic model");
 
     let mut turn_first = sample_turn(

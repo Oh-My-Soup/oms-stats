@@ -150,15 +150,18 @@ impl TurnUsageRecord {
     }
 
     /// Resolve pricing automatically from `oms_model_catalog::bundled_catalog()` if `self.cost`
-    /// is `None`. Returns `Ok(true)` when a catalog model matched, `Ok(false)` otherwise.
+    /// is `None`. Returns `Ok(true)` when a catalog model with pricing metadata matched,
+    /// `Ok(false)` otherwise (marking `cost_unpriced = true` when tokens were consumed).
     pub fn resolve_catalog_pricing(&mut self) -> Result<bool, StatsError> {
         if self.cost.is_some() {
             return Ok(true);
         }
         let catalog = bundled_catalog();
-        if let Some(catalog_model) = catalog.find_model(self.provider.as_str(), self.model.as_str())
+        if let Some(pricing) = catalog
+            .find_model(self.provider.as_str(), self.model.as_str())
+            .and_then(|catalog_model| catalog_model.pricing.as_ref())
         {
-            self.apply_pricing(&catalog_model.pricing)?;
+            self.apply_pricing(pricing)?;
             Ok(true)
         } else {
             let has_tokens = self.usage.input_tokens > 0
