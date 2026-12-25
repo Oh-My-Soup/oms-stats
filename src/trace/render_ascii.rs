@@ -3,12 +3,14 @@
 //! Every user-controlled label is passed through `oms_sdk::sanitize_terminal_text` so untrusted
 //! tool outputs or titles cannot inject ANSI escape sequences or bidirectional overrides.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, convert::Infallible};
 
 use oms_sdk::sanitize_terminal_text;
 
 use crate::{
     aiu::format_micro_usd,
+    dashboard::{check_html_byte_limit, escape_redacted_html},
+    error::StatsError,
     redact::redact_secrets,
     trace::types::{TraceSpan, TraceSpanKind, TraceWaterfall},
 };
@@ -43,12 +45,103 @@ impl Default for AsciiWaterfallOptions {
     }
 }
 
+trait AsciiSink {
+    type Error;
+
+    fn start_line(&mut self) -> Result<(), Self::Error>;
+    fn push_chunk(&mut self, chunk: &str) -> Result<(), Self::Error>;
+
+    fn push_line(&mut self, line: &str) -> Result<(), Self::Error> {
+        self.start_line()?;
+        self.push_chunk(line)
+    }
+}
+
+#[derive(Default)]
+struct PlainAsciiSink {
+    out: String,
+    has_line: bool,
+}
+
+impl AsciiSink for PlainAsciiSink {
+    type Error = Infallible;
+
+    fn start_line(&mut self) -> Result<(), Self::Error> {
+        if self.has_line {
+            self.out.push('\n');
+        } else {
+            self.has_line = true;
+        }
+        Ok(())
+    }
+
+    fn push_chunk(&mut self, chunk: &str) -> Result<(), Self::Error> {
+        self.out.push_str(chunk);
+        Ok(())
+    }
+}
+
+struct BoundedHtmlAsciiSink<'buf> {
+    out: &'buf mut String,
+    max_bytes: usize,
+    has_line: bool,
+}
+
+impl AsciiSink for BoundedHtmlAsciiSink<'_> {
+    type Error = StatsError;
+
+    fn start_line(&mut self) -> Result<(), Self::Error> {
+        check_html_byte_limit(self.out.len(), self.max_bytes)?;
+        if self.has_line {
+            self.out.push('\n');
+            check_html_byte_limit(self.out.len(), self.max_bytes)?;
+        } else {
+            self.has_line = true;
+        }
+        Ok(())
+    }
+
+    fn push_chunk(&mut self, chunk: &str) -> Result<(), Self::Error> {
+        check_html_byte_limit(self.out.len(), self.max_bytes)?;
+        self.out.push_str(&escape_redacted_html(chunk));
+        check_html_byte_limit(self.out.len(), self.max_bytes)
+    }
+}
+
 /// Render a [`TraceWaterfall`] as a compact, pure-ASCII terminal diagram suitable for `/trace`
 /// and `oms stats`.
 pub fn render_waterfall_ascii(
     waterfall: &TraceWaterfall,
     options: &AsciiWaterfallOptions,
 ) -> String {
+    let mut sink = PlainAsciiSink::default();
+    match render_waterfall_ascii_with_sink(waterfall, options, &mut sink) {
+        Ok(()) => sink.out,
+        Err(never) => match never {},
+    }
+}
+
+/// Stream a redacted, HTML-escaped ASCII waterfall directly into `out`, enforcing `max_bytes`
+/// incrementally on every track, span, marker, and critical-path entry (`CS-37`).
+pub(crate) fn write_waterfall_ascii_escaped_bounded(
+    out: &mut String,
+    waterfall: &TraceWaterfall,
+    options: &AsciiWaterfallOptions,
+    max_bytes: usize,
+) -> Result<(), StatsError> {
+    let mut sink = BoundedHtmlAsciiSink {
+        out,
+        max_bytes,
+        has_line: false,
+    };
+    render_waterfall_ascii_with_sink(waterfall, options, &mut sink)
+}
+
+fn render_waterfall_ascii_with_sink<S: AsciiSink>(
+    waterfall: &TraceWaterfall,
+    options: &AsciiWaterfallOptions,
+    sink: &mut S,
+) -> Result<(), S::Error> {
     let total_width = options.width.clamp(MIN_ASCII_WIDTH, MAX_ASCII_WIDTH);
     let label_col_width = (total_width / 3).clamp(20, 38);
     let meta_col_width = 18_usize;
@@ -59,14 +152,13 @@ pub fn render_waterfall_ascii(
         .saturating_sub(4)
         .max(12);
 
-    let mut lines = Vec::new();
     let title_part = waterfall.title.as_deref().map_or_else(String::new, |raw| {
         format!(" - {}", redact_secrets(&sanitize_terminal_text(raw)))
     });
-    lines.push(format!("Trace {}{}", waterfall.session_id, title_part));
+    sink.push_line(&format!("Trace {}{}", waterfall.session_id, title_part))?;
 
     let crit_pct = f64::from(waterfall.critical_path.share_of_wall_bps) / 100.0;
-    lines.push(format!(
+    sink.push_line(&format!(
         "wall {}ms | active {}ms | idle {}ms | model {}ms | tool {}ms | crit {}ms ({crit_pct:.1}%)",
         waterfall.summary.wall_ms,
         waterfall.summary.active_ms,
@@ -74,8 +166,8 @@ pub fn render_waterfall_ascii(
         waterfall.summary.model_ms,
         waterfall.summary.tool_ms,
         waterfall.critical_path.total_active_ms,
-    ));
-    lines.push(format!(
+    ))?;
+    sink.push_line(&format!(
         "turns {} | model calls {} | tool calls {} | errors {} | tokens {} | cost {}",
         waterfall.summary.turn_count,
         waterfall.summary.model_call_count,
@@ -83,15 +175,15 @@ pub fn render_waterfall_ascii(
         waterfall.summary.error_count,
         waterfall.summary.total_tokens,
         format_micro_usd(waterfall.summary.total_cost_micro_usd, 6),
-    ));
+    ))?;
 
     // Timeline ruler header.
     let ruler = format_ruler(bar_width, waterfall.summary.wall_ms);
-    lines.push(format!(
+    sink.push_line(&format!(
         "{:<label_col_width$} |{ruler}| {:<meta_col_width$}",
         "SPAN", "DURATION / COST",
-    ));
-    lines.push("-".repeat(total_width));
+    ))?;
+    sink.push_line(&"-".repeat(total_width))?;
 
     // Collect span lookup for critical path footer.
     let mut span_lookup: BTreeMap<&str, &TraceSpan> = BTreeMap::new();
@@ -107,9 +199,9 @@ pub fn render_waterfall_ascii(
         let model_suffix = track.model.as_deref().map_or_else(String::new, |mdl| {
             format!(" ({})", redact_secrets(&sanitize_terminal_text(mdl)))
         });
-        lines.push(format!(
+        sink.push_line(&format!(
             "{indent}@ {track_label}{model_suffix}{lane_suffix}"
-        ));
+        ))?;
 
         for span in &track.spans {
             span_lookup.insert(span.id.as_str(), span);
@@ -134,7 +226,7 @@ pub fn render_waterfall_ascii(
                 bar_width,
             );
             let meta = format_span_meta(span);
-            lines.push(format!("{fitted_left} |{bar}| {meta}"));
+            sink.push_line(&format!("{fitted_left} |{bar}| {meta}"))?;
         }
 
         if options.show_markers && !track.markers.is_empty() {
@@ -143,43 +235,46 @@ pub fn render_waterfall_ascii(
                     .time_unix_ms
                     .saturating_sub(waterfall.started_at_unix_ms);
                 let clean_marker = redact_secrets(&sanitize_terminal_text(&marker.label));
-                lines.push(format!(
+                sink.push_line(&format!(
                     "{indent}  +{rel_ms}ms [{}] {clean_marker}",
                     marker.kind.as_str(),
-                ));
+                ))?;
             }
         }
     }
 
-    lines.push("-".repeat(total_width));
-    lines.push("Legend: * critical path (#)  = active span  . TTFT wait  ! error".to_owned());
+    sink.push_line(&"-".repeat(total_width))?;
+    sink.push_line("Legend: * critical path (#)  = active span  . TTFT wait  ! error")?;
 
     if options.show_critical_path && !waterfall.critical_path.span_ids.is_empty() {
-        let mut chain_parts = Vec::with_capacity(waterfall.critical_path.span_ids.len());
-        for span_id in &waterfall.critical_path.span_ids {
+        sink.start_line()?;
+        sink.push_chunk("Critical path: ")?;
+        for (idx, span_id) in waterfall.critical_path.span_ids.iter().enumerate() {
+            if idx > 0 {
+                sink.push_chunk(" -> ")?;
+            }
             if let Some(span) = span_lookup.get(span_id.as_str()) {
                 let clean = redact_secrets(&sanitize_terminal_text(&span.label));
-                chain_parts.push(format!("{clean} ({}ms)", span.duration_ms));
+                sink.push_chunk(&format!("{clean} ({}ms)", span.duration_ms))?;
             } else {
-                chain_parts.push(redact_secrets(&sanitize_terminal_text(span_id.as_str())));
+                sink.push_chunk(&redact_secrets(&sanitize_terminal_text(span_id.as_str())))?;
             }
         }
-        lines.push(format!("Critical path: {}", chain_parts.join(" -> ")));
     }
 
     if options.show_tool_stats && !waterfall.summary.tool_stats.is_empty() {
-        lines.push(String::new());
-        lines.push("Tool Latency Breakdown:".to_owned());
+        sink.push_line("")?;
+        sink.push_line("Tool Latency Breakdown:")?;
         for stat in waterfall.summary.tool_stats.iter().take(10) {
             let clean_tool = redact_secrets(&sanitize_terminal_text(&stat.tool_name));
-            lines.push(format!(
+            sink.push_line(&format!(
                 "  {clean_tool:<24} {:>4} calls  {:>3} err  total {:>6}ms  max {:>6}ms",
                 stat.calls, stat.errors, stat.total_ms, stat.max_ms,
-            ));
+            ))?;
         }
     }
 
-    lines.join("\n")
+    Ok(())
 }
 
 fn format_ruler(bar_width: usize, wall_ms: u64) -> String {

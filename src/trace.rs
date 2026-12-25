@@ -10,6 +10,7 @@ use std::{
 };
 
 use oms_contracts::SessionId;
+pub(crate) use render_ascii::write_waterfall_ascii_escaped_bounded;
 pub use render_ascii::{AsciiWaterfallOptions, render_waterfall_ascii};
 pub use types::{
     CriticalPath, MAX_SPAN_DETAIL_BYTES, MAX_SPAN_LABEL_BYTES, MAX_TRACE_DEPTH, MAX_TRACE_MARKERS,

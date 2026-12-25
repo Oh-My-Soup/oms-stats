@@ -361,6 +361,21 @@ pub(crate) fn query_sessions_conn(
         sql.push_str(
             " AND EXISTS (SELECT 1 FROM turns t WHERE t.session_id = session_rollups.session_id",
         );
+        match filter.time_range {
+            TimeRange::All => {}
+            TimeRange::Since { start_unix_ms } => {
+                sql.push_str(" AND t.timestamp_unix_ms >= ?");
+                bind_vals.push(Value::Integer(u64_to_i64(start_unix_ms, "start_unix_ms")?));
+            }
+            TimeRange::Between {
+                start_unix_ms,
+                end_unix_ms,
+            } => {
+                sql.push_str(" AND t.timestamp_unix_ms >= ? AND t.timestamp_unix_ms <= ?");
+                bind_vals.push(Value::Integer(u64_to_i64(start_unix_ms, "start_unix_ms")?));
+                bind_vals.push(Value::Integer(u64_to_i64(end_unix_ms, "end_unix_ms")?));
+            }
+        }
         if let Some(provider) = &filter.provider {
             sql.push_str(" AND t.provider = ?");
             bind_vals.push(Value::Text(provider.as_str().to_owned()));

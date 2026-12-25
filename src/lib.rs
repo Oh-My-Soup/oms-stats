@@ -4,9 +4,9 @@
 //!
 //! # RFC-0001 / RFC-0002 Guarantees
 //! - `#![forbid(unsafe_code)]`: zero `unsafe` anywhere in the crate (`CS-15`, `CS-64`).
-//! - **Private Storage (`0o700` dir / `0o600` files)**: refuses symlinked database paths and
-//!   parent directories, creates owner-only directories and files before `SQLite` opens them, and
-//!   hardens WAL/SHM sidecars.
+//! - **Private Storage (`0o700` dir / `0o600` files)**: refuses symlinked or non-regular database
+//!   paths, sidecars, and parent directories, creates owner-only directories and files before
+//!   `SQLite` opens them, and hardens WAL/SHM/journal sidecars.
 //! - **Checked Integer Billing (`CS-36`)**: exact `u128` `micro-USD` (via `oms-model-catalog`)
 //!   and `nano-AIU` arithmetic with fail-closed overflow checks.
 //! - **Bounded Memory & Inputs (`CS-37`)**: streaming `64 KiB` chunk tokenizer with hard byte cap,

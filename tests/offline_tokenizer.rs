@@ -363,3 +363,57 @@ fn analyze_file_path_rejects_non_regular_files_fifos_and_device_nodes() {
         ));
     }
 }
+
+#[test]
+fn toks_table_and_cost_estimate_line_redact_secrets_and_sanitize_terminal_escapes() {
+    use oms_stats::{REDACTED_MARKER, ToksReport};
+
+    let tok = OfflineTokenizer::new();
+    let mut report: ToksReport = tok.analyze_str("sample text").unwrap();
+    report.source = TokenSource::File {
+        label: "/tmp/https://alice:p@ssw0rd!2026@host/v1?api_key=abc%2Fsecret%3Dvalue \x1b[31mred\x1b[0m"
+            .to_owned(),
+    };
+    report.encodings[0].name = "enc-DB_PASSWORD=my$ecret!99\x1b[2J".to_owned();
+    report.encodings[0].model_families =
+        "family sk-ant-api03-abcdefghijklmnopqrstuv \u{202E}bidi".to_owned();
+
+    let table = format_toks_table(&report);
+    for leaked in [
+        "p@ssw0rd",
+        "abc%2F",
+        "%3Dvalue",
+        "my$ecret",
+        "sk-ant-api03",
+        "abcdefghijklmnopqrstuv",
+    ] {
+        assert!(
+            !table.contains(leaked),
+            "toks table leaked secret fragment `{leaked}`:\n{table}"
+        );
+    }
+    assert!(!table.contains('\x1b'));
+    assert!(!table.contains('\u{202E}'));
+    assert!(table.contains(REDACTED_MARKER));
+
+    let estimate = tok
+        .estimate_cost_with_pricing(CustomCostEstimateRequest {
+            provider: "custom api_key=abcd%2Fsecret\x1b[31m",
+            model_id: "model-sk-proj-supersecret1234567890",
+            encoding: TokenEncoding::O200kBase,
+            input_tokens: 1_000,
+            output_tokens: 200,
+            pricing: &ModelPricing::new(1.0, 2.0, 0.1, 1.25),
+            context_window_tokens: Some(100_000),
+        })
+        .unwrap();
+    let cost_line = format_cost_estimate_line(&estimate);
+    for leaked in ["abcd%2Fsecret", "sk-proj-", "supersecret1234567890"] {
+        assert!(
+            !cost_line.contains(leaked),
+            "cost estimate line leaked secret fragment `{leaked}`:\n{cost_line}"
+        );
+    }
+    assert!(!cost_line.contains('\x1b'));
+    assert!(cost_line.contains(REDACTED_MARKER));
+}

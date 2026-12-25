@@ -196,6 +196,15 @@ impl TurnUsageRecord {
                 ));
             }
         }
+        if self.usage.cached_input_tokens > self.usage.input_tokens {
+            return Err(StatsError::invalid_input(
+                "cached_input_tokens",
+                format!(
+                    "cached_input_tokens ({}) cannot exceed input_tokens ({})",
+                    self.usage.cached_input_tokens, self.usage.input_tokens
+                ),
+            ));
+        }
         let _ = self.total_tokens()?;
         Ok(())
     }

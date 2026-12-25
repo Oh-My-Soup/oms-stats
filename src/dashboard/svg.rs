@@ -8,9 +8,13 @@ use std::fmt::{self, Write};
 
 use crate::{
     aiu::format_micro_usd,
-    dashboard::escape::{
-        escape_html, escape_redacted_html, escape_redacted_truncated_html, truncate_chars,
+    dashboard::{
+        check_html_byte_limit,
+        escape::{
+            escape_html, escape_redacted_html, escape_redacted_truncated_html, truncate_chars,
+        },
     },
+    error::StatsError,
     redact::redact_secrets,
     store::{ModelBreakdown, TimeSeriesBucket},
     trace::{TraceSpanKind, TraceWaterfall},
@@ -221,16 +225,23 @@ pub(crate) fn render_model_share_svg(models: &[ModelBreakdown]) -> String {
     svg
 }
 
-/// Render an inline SVG trace waterfall diagram with hierarchical tracks, parallel lanes, TTFT
-/// overlays, point markers, and bold critical-path highlights.
-pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
+/// Stream an inline SVG trace waterfall diagram directly into `out`, enforcing `max_bytes`
+/// incrementally before and after each track, marker, and span (`CS-37`).
+pub(crate) fn write_trace_waterfall_svg_bounded(
+    out: &mut String,
+    waterfall: &TraceWaterfall,
+    max_bytes: usize,
+) -> Result<(), StatsError> {
+    check_html_byte_limit(out.len(), max_bytes)?;
+
     let total_rows: usize = waterfall
         .tracks
         .iter()
         .map(|track| 1_usize.saturating_add(track.spans.len()))
         .sum();
     if total_rows == 0 {
-        return "<p class=\"empty\">Trace contains no spans.</p>".to_owned();
+        out.push_str("<p class=\"empty\">Trace contains no spans.</p>");
+        return check_html_byte_limit(out.len(), max_bytes);
     }
 
     let width: u32 = 960;
@@ -254,9 +265,8 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
     let wall_ms = waterfall.summary.wall_ms;
     let start_ms = waterfall.started_at_unix_ms;
 
-    let mut svg = String::with_capacity(4096);
     push_fmt(
-        &mut svg,
+        out,
         format_args!(
             "<svg class=\"waterfall-svg\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"Trace waterfall for {}\">",
             escape_redacted_html(&waterfall.session_id.to_string()),
@@ -268,7 +278,7 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
         let tick_x = timeline_x.saturating_add((timeline_width.saturating_mul(step)) / 4);
         let tick_ms = (u128::from(wall_ms).saturating_mul(u128::from(step))) / 4;
         push_fmt(
-            &mut svg,
+            out,
             format_args!(
                 "<line class=\"grid-line\" x1=\"{tick_x}\" y1=\"{header_height}\" x2=\"{tick_x}\" y2=\"{}\"/>\
                  <text class=\"axis-label\" x=\"{tick_x}\" y=\"18\" text-anchor=\"middle\">{tick_ms}ms</text>",
@@ -276,16 +286,18 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
             ),
         );
     }
+    check_html_byte_limit(out.len(), max_bytes)?;
 
     let mut row_idx: u32 = 0;
     for track in &waterfall.tracks {
+        check_html_byte_limit(out.len(), max_bytes)?;
         let track_y = header_height.saturating_add(row_idx.saturating_mul(row_height));
         let indent_px = u32::try_from(track.depth.min(6))
             .unwrap_or(0)
             .saturating_mul(12);
         let safe_track = escape_redacted_truncated_html(&track.label, 30);
         push_fmt(
-            &mut svg,
+            out,
             format_args!(
                 "<rect class=\"track-bg\" x=\"0\" y=\"{track_y}\" width=\"{width}\" height=\"{row_height}\"/>\
                  <text class=\"track-label\" x=\"{}\" y=\"{}\">{safe_track}</text>",
@@ -293,8 +305,10 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
                 track_y.saturating_add(16),
             ),
         );
+        check_html_byte_limit(out.len(), max_bytes)?;
 
         for marker in &track.markers {
+            check_html_byte_limit(out.len(), max_bytes)?;
             let rel = marker.time_unix_ms.saturating_sub(start_ms);
             let mx = timeline_x.saturating_add(scale_u128_to_u32(
                 u128::from(rel),
@@ -304,18 +318,20 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
             let my = track_y.saturating_add(12);
             let safe_marker = escape_redacted_html(&marker.label);
             push_fmt(
-                &mut svg,
+                out,
                 format_args!(
                     "<circle class=\"trace-marker\" cx=\"{mx}\" cy=\"{my}\" r=\"4\">\
                      <title>[{}] {safe_marker} (+{rel}ms)</title></circle>",
                     marker.kind.as_str(),
                 ),
             );
+            check_html_byte_limit(out.len(), max_bytes)?;
         }
 
         row_idx = row_idx.saturating_add(1);
 
         for span in &track.spans {
+            check_html_byte_limit(out.len(), max_bytes)?;
             let span_y = header_height.saturating_add(row_idx.saturating_mul(row_height));
             let span_indent = u32::try_from(track.depth.saturating_add(span.depth).min(6))
                 .unwrap_or(0)
@@ -345,7 +361,7 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
             let dur_x = width.saturating_sub(8);
 
             push_fmt(
-                &mut svg,
+                out,
                 format_args!(
                     "<text class=\"span-label\" x=\"{}\" y=\"{}\">{safe_label}</text>\
                      <rect class=\"{css_classes}\" x=\"{bar_x}\" y=\"{}\" width=\"{bar_w}\" height=\"16\" rx=\"3\">\
@@ -367,7 +383,7 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
                         .min(bar_w);
                         if ttft_w > 0 {
                             push_fmt(
-                                &mut svg,
+                                out,
                                 format_args!(
                                     "<rect class=\"ttft-overlay\" x=\"{bar_x}\" y=\"{}\" width=\"{ttft_w}\" height=\"16\" rx=\"3\"/>",
                                     span_y.saturating_add(4),
@@ -379,19 +395,20 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
             }
 
             push_fmt(
-                &mut svg,
+                out,
                 format_args!(
                     "<text class=\"row-value\" x=\"{dur_x}\" y=\"{}\" text-anchor=\"end\">{dur_label}</text>",
                     span_y.saturating_add(16),
                 ),
             );
+            check_html_byte_limit(out.len(), max_bytes)?;
 
             row_idx = row_idx.saturating_add(1);
         }
     }
 
-    svg.push_str("</svg>");
-    svg
+    out.push_str("</svg>");
+    check_html_byte_limit(out.len(), max_bytes)
 }
 
 fn build_span_tooltip(span: &crate::trace::TraceSpan) -> String {

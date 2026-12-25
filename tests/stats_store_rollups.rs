@@ -1189,3 +1189,560 @@ fn concurrent_writers_and_hybrid_range_readers_observe_consistent_snapshots() {
     // Release SQLite handles cleanly before TempDir drops (Windows safety).
     store.close().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn open_refuses_symlinked_and_non_regular_sidecars_non_regular_db_and_stat_errors() {
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+        process::Command,
+    };
+
+    let temp = TempDir::new().unwrap();
+
+    // Pre-existing symlinked -wal, -shm, and -journal sidecars (both pointing to a real file and
+    // dangling) must be rejected before SQLite opens the DB, leaving target files untouched.
+    let target = temp.path().join("outside-target.txt");
+    std::fs::write(&target, b"untouched").unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let dir = temp.path().join(format!("sym-existing{suffix}"));
+        std::fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("stats.db");
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        symlink(&target, Path::new(&sidecar)).unwrap();
+
+        assert!(
+            matches!(
+                StatsStore::open(&db_path),
+                Err(StatsError::SecurityBoundary(_))
+            ),
+            "expected SecurityBoundary for symlinked {suffix}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+        let dangling_dir = temp.path().join(format!("sym-dangling{suffix}"));
+        std::fs::create_dir(&dangling_dir).unwrap();
+        let dangling_db = dangling_dir.join("stats.db");
+        let dangling_target = temp.path().join(format!("never-created{suffix}"));
+        let mut dangling_sidecar = dangling_db.as_os_str().to_os_string();
+        dangling_sidecar.push(suffix);
+        symlink(&dangling_target, Path::new(&dangling_sidecar)).unwrap();
+
+        assert!(
+            matches!(
+                StatsStore::open(&dangling_db),
+                Err(StatsError::SecurityBoundary(_))
+            ),
+            "expected SecurityBoundary for dangling symlinked {suffix}"
+        );
+        assert!(!dangling_target.exists());
+    }
+
+    // Non-regular DB paths (FIFO and character device) must fail closed without blocking.
+    let db_fifo = temp.path().join("stats.fifo");
+    let mkfifo_db = Command::new("mkfifo")
+        .arg(&db_fifo)
+        .status()
+        .expect("mkfifo should be available on Unix");
+    assert!(mkfifo_db.success());
+    assert!(matches!(
+        StatsStore::open(&db_fifo),
+        Err(StatsError::InvalidInput {
+            field: "db_path",
+            ..
+        })
+    ));
+    assert!(matches!(
+        StatsStore::open(Path::new("/dev/null")),
+        Err(StatsError::InvalidInput {
+            field: "db_path",
+            ..
+        })
+    ));
+
+    // Pre-existing FIFO and directory sidecars must fail closed before SQLite touches them.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let fifo_dir = temp.path().join(format!("fifo-sidecar{suffix}"));
+        std::fs::create_dir(&fifo_dir).unwrap();
+        let fifo_db = fifo_dir.join("stats.db");
+        let mut sidecar = fifo_db.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let mkfifo_sidecar = Command::new("mkfifo")
+            .arg(Path::new(&sidecar))
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(mkfifo_sidecar.success());
+
+        assert!(
+            matches!(
+                StatsStore::open(&fifo_db),
+                Err(StatsError::InvalidInput {
+                    field: "db_path",
+                    ..
+                })
+            ),
+            "expected InvalidInput for FIFO {suffix}"
+        );
+
+        let dir_sidecar_parent = temp.path().join(format!("dir-sidecar{suffix}"));
+        std::fs::create_dir(&dir_sidecar_parent).unwrap();
+        let dir_db = dir_sidecar_parent.join("stats.db");
+        let mut dir_sidecar = dir_db.as_os_str().to_os_string();
+        dir_sidecar.push(suffix);
+        std::fs::create_dir(Path::new(&dir_sidecar)).unwrap();
+
+        assert!(
+            matches!(
+                StatsStore::open(&dir_db),
+                Err(StatsError::InvalidInput {
+                    field: "db_path",
+                    ..
+                })
+            ),
+            "expected InvalidInput for directory {suffix}"
+        );
+    }
+
+    // Non-NotFound stat error on DB path fails closed (non-root users cannot search a 0o000 dir).
+    let blocked_dir = temp.path().join("blocked-dir");
+    std::fs::create_dir(&blocked_dir).unwrap();
+    let blocked_db = blocked_dir.join("stats.db");
+    std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let stat_denied = std::fs::symlink_metadata(&blocked_db)
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied);
+    if stat_denied {
+        assert!(matches!(
+            StatsStore::open(&blocked_db),
+            Err(StatsError::Io(_))
+        ));
+    }
+    std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn redacts_unquoted_credentials_containing_special_and_percent_encoded_characters() {
+    use oms_stats::{REDACTED_MARKER, redact_secrets};
+
+    let samples = [
+        (
+            "DB_PASSWORD=p@ssw0rd!2026",
+            "DB_PASSWORD=[REDACTED]",
+            &["p@ssw0rd", "ssw0rd", "2026"][..],
+        ),
+        (
+            "password=my$ecret!99",
+            "password=[REDACTED]",
+            &["my$ecret", "ecret", "99"][..],
+        ),
+        (
+            "https://api.example.com/v1?api_key=abc%2Fsecret%3Dvalue",
+            "https://api.example.com/v1?api_key=[REDACTED]",
+            &["abc%2F", "secret", "%3Dvalue"][..],
+        ),
+        (
+            "https://api.example.com/v1?api_key=abc%2Fsecret%3Dvalue&page=2",
+            "https://api.example.com/v1?api_key=[REDACTED]&page=2",
+            &["abc%2F", "secret", "%3Dvalue"][..],
+        ),
+        (
+            "api_key=abcd%2Fsecret",
+            "api_key=[REDACTED]",
+            &["abcd", "%2Fsecret", "secret"][..],
+        ),
+        (
+            "token=a*b$c!d@e%20f ok",
+            "token=[REDACTED] ok",
+            &["a*b", "c!d", "e%20f"][..],
+        ),
+        (
+            "Bearer ab%2Fcd@ef!123 done",
+            "Bearer [REDACTED] done",
+            &["ab%2F", "cd@ef", "123"][..],
+        ),
+    ];
+
+    for (raw, expected, leaked_fragments) in samples {
+        let redacted = redact_secrets(raw);
+        assert_eq!(redacted, expected, "unexpected redaction for `{raw}`");
+        assert!(redacted.contains(REDACTED_MARKER));
+        for fragment in leaked_fragments {
+            assert!(
+                !redacted.contains(fragment),
+                "secret fragment `{fragment}` leaked in `{redacted}`"
+            );
+        }
+        assert_eq!(
+            redact_secrets(&redacted),
+            redacted,
+            "redaction was not idempotent for `{raw}`"
+        );
+    }
+}
+
+#[test]
+fn concurrent_open_on_fresh_database_initializes_schema_without_races() {
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("race-open").join("stats.db");
+    let worker_count = 8_usize;
+    let barrier = Arc::new(Barrier::new(worker_count));
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for worker_idx in 0..worker_count {
+        let path_clone = db_path.clone();
+        let barrier_clone = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier_clone.wait();
+            let store = StatsStore::open(&path_clone).unwrap();
+            let turn = sample_turn(
+                u64::try_from(worker_idx).unwrap() + 1,
+                &format!("open-race-{worker_idx}"),
+                "/work/open-race",
+                "ollama",
+                "local-model",
+                MONDAY_2026_06_15_MS + u64::try_from(worker_idx).unwrap() * 1_000,
+                TokenUsage {
+                    input_tokens: 500,
+                    output_tokens: 50,
+                    cached_input_tokens: 0,
+                    reasoning_tokens: 0,
+                },
+            );
+            store.record_turn(&turn).unwrap();
+            store.close().unwrap();
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let verifier = StatsStore::open(&db_path).unwrap();
+    let overall = verifier.query_overall(&StatsFilter::default()).unwrap();
+    assert_eq!(overall.turn_count, u64::try_from(worker_count).unwrap());
+    verifier.close().unwrap();
+}
+
+#[test]
+fn query_time_series_enforces_maximum_bucket_limit() {
+    let store = StatsStore::open_in_memory().unwrap();
+    let usage = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_input_tokens: 0,
+        reasoning_tokens: 0,
+    };
+
+    // Populate 10_000 distinct hourly buckets (plus an extra turn inside an existing bucket).
+    let mut first_batch = Vec::with_capacity(10_000);
+    for hour_idx in 0_u64..10_000 {
+        first_batch.push(sample_turn(
+            1,
+            &format!("ts-hour-{hour_idx}"),
+            "/work/ts-cap",
+            "ollama",
+            "local-free",
+            MONDAY_2026_06_15_MS + hour_idx * HOUR_MS,
+            usage,
+        ));
+    }
+    store.record_turns(&first_batch).unwrap();
+
+    let same_bucket = sample_turn(
+        1,
+        "ts-hour-extra",
+        "/work/ts-cap",
+        "ollama",
+        "local-free",
+        MONDAY_2026_06_15_MS + 60_000,
+        usage,
+    );
+    store.record_turn(&same_bucket).unwrap();
+
+    let at_limit = store
+        .query_time_series(&StatsFilter::default(), TimeGranularity::Hourly)
+        .unwrap();
+    assert_eq!(at_limit.len(), 10_000);
+
+    // Adding one more distinct hour trips the bounded bucket limit for Hourly, while coarser
+    // Daily granularity (~417 buckets) continues to succeed.
+    let overflow_turn = sample_turn(
+        1,
+        "ts-hour-overflow",
+        "/work/ts-cap",
+        "ollama",
+        "local-free",
+        MONDAY_2026_06_15_MS + 10_000 * HOUR_MS,
+        usage,
+    );
+    store.record_turn(&overflow_turn).unwrap();
+
+    assert!(matches!(
+        store.query_time_series(&StatsFilter::default(), TimeGranularity::Hourly),
+        Err(StatsError::LimitExceeded {
+            resource: "time_series_buckets",
+            observed: 10_001,
+            max: 10_000,
+        })
+    ));
+
+    let daily = store
+        .query_time_series(&StatsFilter::default(), TimeGranularity::Daily)
+        .unwrap();
+    assert!(!daily.is_empty() && daily.len() < 500);
+}
+
+#[test]
+fn rejects_turn_when_cached_input_tokens_exceed_input_tokens() {
+    let store = StatsStore::open_in_memory().unwrap();
+
+    let valid_turn = sample_turn(
+        200,
+        "valid-uncached",
+        "/work/cache-val",
+        "openai",
+        "gpt-4o",
+        MONDAY_2026_06_15_MS,
+        TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+        },
+    );
+    store.record_turn(&valid_turn).unwrap();
+
+    let malformed_turn = sample_turn(
+        200,
+        "malformed-cached",
+        "/work/cache-val",
+        "openai",
+        "gpt-4o",
+        MONDAY_2026_06_15_MS + 1_000,
+        TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cached_input_tokens: 500,
+            reasoning_tokens: 0,
+        },
+    );
+    assert!(matches!(
+        malformed_turn.validate(),
+        Err(StatsError::InvalidInput {
+            field: "cached_input_tokens",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.record_turn(&malformed_turn),
+        Err(StatsError::InvalidInput {
+            field: "cached_input_tokens",
+            ..
+        })
+    ));
+
+    // Rejected malformed turn must not inflate aggregated cache hit rate across other turns.
+    let overall = store.query_overall(&StatsFilter::default()).unwrap();
+    assert_eq!(overall.turn_count, 1);
+    assert_eq!(overall.cache_hit_rate_bps, 0);
+
+    // Exact boundary (cached_input_tokens == input_tokens) is accepted.
+    let full_hit_turn = sample_turn(
+        201,
+        "full-cache-hit",
+        "/work/cache-val",
+        "openai",
+        "gpt-4o",
+        MONDAY_2026_06_15_MS + 2_000,
+        TokenUsage {
+            input_tokens: 250,
+            output_tokens: 50,
+            cached_input_tokens: 250,
+            reasoning_tokens: 0,
+        },
+    );
+    store.record_turn(&full_hit_turn).unwrap();
+    let hit_only = store
+        .query_overall(&StatsFilter {
+            session_id: Some(SessionId::new(201)),
+            ..StatsFilter::default()
+        })
+        .unwrap();
+    assert_eq!(hit_only.cache_hit_rate_bps, 10_000);
+}
+
+#[test]
+fn query_sessions_constrains_provider_model_and_role_filters_to_time_range() {
+    let store = StatsStore::open_in_memory().unwrap();
+    let usage = TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 100,
+        cached_input_tokens: 0,
+        reasoning_tokens: 0,
+    };
+
+    // Single session spanning five days with distinct provider, model, and role on day zero vs
+    // day four.
+    let mut early_turn = sample_turn(
+        777,
+        "early-openai",
+        "/work/sessions",
+        "openai",
+        "gpt-4o",
+        MONDAY_2026_06_15_MS,
+        usage,
+    );
+    early_turn.agent_role = AgentRole::Main;
+
+    let mut late_turn = sample_turn(
+        777,
+        "late-anthropic",
+        "/work/sessions",
+        "anthropic",
+        "claude-sonnet-4-5",
+        MONDAY_2026_06_15_MS + 4 * DAY_MS,
+        usage,
+    );
+    late_turn.agent_role = AgentRole::Subagent;
+
+    store.record_turns(&[early_turn, late_turn]).unwrap();
+    store.refresh_rollups().unwrap();
+
+    let late_between = TimeRange::Between {
+        start_unix_ms: MONDAY_2026_06_15_MS + 3 * DAY_MS,
+        end_unix_ms: MONDAY_2026_06_15_MS + 5 * DAY_MS,
+    };
+    let late_since = TimeRange::Since {
+        start_unix_ms: MONDAY_2026_06_15_MS + 3 * DAY_MS,
+    };
+
+    // Early turn's provider, model, and role must NOT match the late time window.
+    for time_range in [late_between, late_since] {
+        assert_eq!(
+            store
+                .query_sessions(
+                    &StatsFilter {
+                        time_range,
+                        provider: Some(ProviderKey::new("openai").unwrap()),
+                        ..StatsFilter::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .query_sessions(
+                    &StatsFilter {
+                        time_range,
+                        model: Some(ModelKey::new("gpt-4o").unwrap()),
+                        ..StatsFilter::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .query_sessions(
+                    &StatsFilter {
+                        time_range,
+                        agent_role: Some(AgentRole::Main),
+                        ..StatsFilter::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Late turn's provider, model, and role DO match the late time window.
+        assert_eq!(
+            store
+                .query_sessions(
+                    &StatsFilter {
+                        time_range,
+                        provider: Some(ProviderKey::new("anthropic").unwrap()),
+                        ..StatsFilter::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_sessions(
+                    &StatsFilter {
+                        time_range,
+                        model: Some(ModelKey::new("claude-sonnet-4-5").unwrap()),
+                        ..StatsFilter::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_sessions(
+                    &StatsFilter {
+                        time_range,
+                        agent_role: Some(AgentRole::Subagent),
+                        ..StatsFilter::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // Gap window strictly between both turns matches neither provider.
+    let gap_window = TimeRange::Between {
+        start_unix_ms: MONDAY_2026_06_15_MS + DAY_MS,
+        end_unix_ms: MONDAY_2026_06_15_MS + 2 * DAY_MS,
+    };
+    assert_eq!(
+        store
+            .query_sessions(
+                &StatsFilter {
+                    time_range: gap_window,
+                    provider: Some(ProviderKey::new("openai").unwrap()),
+                    ..StatsFilter::default()
+                },
+                10,
+            )
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .query_sessions(
+                &StatsFilter {
+                    time_range: gap_window,
+                    provider: Some(ProviderKey::new("anthropic").unwrap()),
+                    ..StatsFilter::default()
+                },
+                10,
+            )
+            .unwrap()
+            .len(),
+        0
+    );
+}

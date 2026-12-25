@@ -1,7 +1,7 @@
 //! Cross-session `SQLite` WAL usage rollup store (`StatsStore`).
 //!
 //! Stores per-turn and per-tool-call telemetry inside a hardened private directory (`0o700` dir,
-//! `0o600` database and WAL/SHM sidecars on Unix; owner-only ACLs on Windows), maintains
+//! `0o600` database and WAL/SHM/journal sidecars on Unix; owner-only ACLs on Windows), maintains
 //! trigger-backed hourly and session rollups, and computes exact checked `u128` USD and AIU
 //! aggregates across models, providers, projects, tools, sessions, and time series.
 
@@ -89,9 +89,10 @@ impl StatsStore {
     /// Open or create a durable file-backed `SQLite` WAL stats store at `path` with the default
     /// [`AiuNormalizationPolicy`].
     ///
-    /// Refuses symlinked database files or parent directories, creates missing private parents
-    /// (`0o700` on Unix / owner-only ACLs on Windows), creates and restricts the DB and WAL/SHM
-    /// sidecars (`0o600` on Unix), and enables `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`.
+    /// Refuses symlinked or non-regular database files, sidecars, or parent directories, creates
+    /// missing private parents (`0o700` on Unix / owner-only ACLs on Windows), creates and
+    /// restricts the DB and WAL/SHM/journal sidecars (`0o600` on Unix), and enables
+    /// `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StatsError> {
         Self::open_with_policy(path, AiuNormalizationPolicy::default())
     }
@@ -106,7 +107,7 @@ impl StatsStore {
         let path = path.as_ref();
         prepare_private_sqlite_path(path)?;
 
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -115,7 +116,7 @@ impl StatsStore {
         .map_err(|err| StatsError::from_sqlite(&err))?;
 
         configure_pragmas(&conn, true)?;
-        initialize_schema(&conn)?;
+        initialize_schema(&mut conn)?;
         harden_sqlite_db_files(path)?;
 
         Ok(Self {
@@ -135,9 +136,9 @@ impl StatsStore {
         aiu_policy: AiuNormalizationPolicy,
     ) -> Result<Self, StatsError> {
         aiu_policy.validate()?;
-        let conn = Connection::open_in_memory().map_err(|err| StatsError::from_sqlite(&err))?;
+        let mut conn = Connection::open_in_memory().map_err(|err| StatsError::from_sqlite(&err))?;
         configure_pragmas(&conn, false)?;
-        initialize_schema(&conn)?;
+        initialize_schema(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(Some(conn))),
@@ -207,7 +208,7 @@ impl StatsStore {
             tx.commit().map_err(|err| StatsError::from_sqlite(&err))?;
             Ok(records.len())
         })?;
-        self.harden_sidecars_best_effort();
+        self.harden_db_files()?;
         Ok(count)
     }
 
@@ -241,20 +242,22 @@ impl StatsStore {
             tx.commit().map_err(|err| StatsError::from_sqlite(&err))?;
             Ok(records.len())
         })?;
-        self.harden_sidecars_best_effort();
+        self.harden_db_files()?;
         Ok(count)
     }
 
     /// Recompute all dirty hourly turn/tool rollups and session rollups atomically.
     pub fn refresh_rollups(&self) -> Result<RollupRefreshReport, StatsError> {
-        self.with_conn_mut(|conn| {
+        let report = self.with_conn_mut(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StatsError::from_sqlite(&err))?;
             let report = refresh_dirty_rollups_tx(&tx)?;
             tx.commit().map_err(|err| StatsError::from_sqlite(&err))?;
             Ok(report)
-        })
+        })?;
+        self.harden_db_files()?;
+        Ok(report)
     }
 
     /// Return the count of hourly buckets awaiting rollup refresh.
@@ -392,7 +395,7 @@ impl StatsStore {
             Ok((result, true))
         })?;
         if refreshed {
-            self.harden_sidecars_best_effort();
+            self.harden_db_files()?;
         }
         Ok(output)
     }
@@ -425,12 +428,11 @@ impl StatsStore {
         action(conn)
     }
 
-    fn harden_sidecars_best_effort(&self) {
+    fn harden_db_files(&self) -> Result<(), StatsError> {
         if let Some(path) = &self.db_path {
-            if harden_sqlite_db_files(path).is_err() {
-                // Best effort after WAL creation.
-            }
+            harden_sqlite_db_files(path)?;
         }
+        Ok(())
     }
 }
 

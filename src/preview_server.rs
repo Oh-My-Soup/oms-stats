@@ -16,6 +16,7 @@
 //!   and a concurrency semaphore (`CS-37`).
 
 use std::{
+    io::{self, ErrorKind},
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -130,35 +131,9 @@ impl DashboardPreviewServer {
             conn_timeout: Duration::from_millis(timeout_ms),
         });
         let permits = Arc::new(Semaphore::new(max_conns));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _peer)) => {
-                                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                                    drop(stream);
-                                    continue;
-                                };
-                                let state_clone = Arc::clone(&state);
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    handle_connection(stream, &state_clone).await;
-                                });
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-        });
+        let task = tokio::spawn(run_accept_loop(listener, shutdown_rx, permits, state));
 
         Ok(Self {
             local_addr,
@@ -197,6 +172,63 @@ impl Drop for DashboardPreviewServer {
         }
         if let Some(handle) = self.task.take() {
             handle.abort();
+        }
+    }
+}
+
+trait AcceptStream {
+    async fn accept_stream(&mut self) -> io::Result<TcpStream>;
+}
+
+impl AcceptStream for TcpListener {
+    async fn accept_stream(&mut self) -> io::Result<TcpStream> {
+        self.accept().await.map(|(stream, _peer)| stream)
+    }
+}
+
+/// Classify transient `accept()` errors that affect only a single queued connection or signal
+/// delivery and must not terminate the preview accept loop.
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::Interrupted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+    )
+}
+
+async fn run_accept_loop<L: AcceptStream>(
+    mut listener: L,
+    mut shutdown_rx: watch::Receiver<bool>,
+    permits: Arc<Semaphore>,
+    state: Arc<ServerState>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept_stream() => {
+                match accepted {
+                    Ok(stream) => {
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let state_clone = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_connection(stream, &state_clone).await;
+                        });
+                    }
+                    Err(err) if is_transient_accept_error(&err) => {}
+                    Err(_) => break,
+                }
+            }
         }
     }
 }
@@ -580,7 +612,41 @@ pub(crate) fn is_allowed_loopback_host(host: &str, bound_port: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_allowed_loopback_host, is_valid_header_name};
+    use std::{
+        collections::VecDeque,
+        io::{self, ErrorKind},
+        net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::{Semaphore, watch},
+    };
+
+    use super::{
+        AcceptStream, ServerState, is_allowed_loopback_host, is_transient_accept_error,
+        is_valid_header_name, run_accept_loop,
+    };
+
+    struct FaultInjectingListener {
+        errors: VecDeque<ErrorKind>,
+        inner: Option<TcpListener>,
+    }
+
+    impl AcceptStream for FaultInjectingListener {
+        async fn accept_stream(&mut self) -> io::Result<TcpStream> {
+            if let Some(kind) = self.errors.pop_front() {
+                return Err(io::Error::new(kind, "injected accept error"));
+            }
+            match &self.inner {
+                Some(listener) => listener.accept().await.map(|(stream, _peer)| stream),
+                None => Err(io::Error::new(ErrorKind::InvalidInput, "listener closed")),
+            }
+        }
+    }
 
     #[test]
     fn loopback_host_validation_requires_port_for_non_default_listeners() {
@@ -612,5 +678,81 @@ mod tests {
         assert!(!is_valid_header_name(" Host"));
         assert!(!is_valid_header_name("Host\t"));
         assert!(!is_valid_header_name("Bad Header"));
+    }
+
+    #[tokio::test]
+    async fn accept_loop_continues_on_transient_errors_and_exits_on_fatal_error() {
+        for transient in [
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(is_transient_accept_error(&io::Error::new(
+                transient,
+                "transient",
+            )));
+        }
+        for fatal in [
+            ErrorKind::InvalidInput,
+            ErrorKind::PermissionDenied,
+            ErrorKind::BrokenPipe,
+            ErrorKind::Other,
+        ] {
+            assert!(!is_transient_accept_error(&io::Error::new(fatal, "fatal")));
+        }
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(ServerState {
+            bound_port: addr.port(),
+            html: Arc::from("<!DOCTYPE html><html><body>ok</body></html>"),
+            snapshot_json: None,
+            conn_timeout: Duration::from_secs(2),
+        });
+        let permits = Arc::new(Semaphore::new(4));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let faulty = FaultInjectingListener {
+            errors: VecDeque::from([
+                ErrorKind::Interrupted,
+                ErrorKind::ConnectionReset,
+                ErrorKind::ConnectionAborted,
+            ]),
+            inner: Some(listener),
+        };
+        let handle = tokio::spawn(run_accept_loop(
+            faulty,
+            shutdown_rx,
+            Arc::clone(&permits),
+            Arc::clone(&state),
+        ));
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let response_text = String::from_utf8(response).unwrap();
+        assert!(response_text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response_text.ends_with(r#"{"status":"ok"}"#));
+
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap();
+
+        // A non-transient accept error terminates the loop cleanly without hanging.
+        let (_fatal_tx, fatal_rx) = watch::channel(false);
+        let fatal_listener = FaultInjectingListener {
+            errors: VecDeque::from([ErrorKind::Interrupted, ErrorKind::InvalidInput]),
+            inner: None,
+        };
+        run_accept_loop(fatal_listener, fatal_rx, permits, state).await;
     }
 }

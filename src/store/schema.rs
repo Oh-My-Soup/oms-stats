@@ -1,22 +1,38 @@
 //! `SQLite` WAL schema, pragmas, dirty-tracking triggers, and checked integer boundary helpers
 //! for [`crate::StatsStore`].
 
-use rusqlite::{Connection, params};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::StatsError;
 
 /// Current schema version stored in `stats_meta`.
 pub(crate) const STATS_SCHEMA_VERSION: u32 = 1;
 
+/// `SQLite` busy timeout in milliseconds.
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+/// Bounded wall-clock deadline for retrying `PRAGMA journal_mode = WAL;` when another connection
+/// temporarily holds a lock (`SQLite` ignores `busy_timeout` during concurrent WAL transitions).
+const WAL_TRANSITION_TIMEOUT: Duration = Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS);
+
+/// Short bounded pause between WAL transition retry attempts (`CS-37`).
+const WAL_TRANSITION_RETRY_PAUSE: Duration = Duration::from_millis(5);
+
+/// Hard upper bound on WAL transition retry attempts (`CS-37`).
+const MAX_WAL_TRANSITION_ATTEMPTS: usize = 1_000;
+
 /// Configure `SQLite` durability, WAL, foreign-key, and contention pragmas.
 pub(crate) fn configure_pragmas(conn: &Connection, file_backed: bool) -> Result<(), StatsError> {
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
         .map_err(|err| StatsError::from_sqlite(&err))?;
 
     if file_backed {
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-            .map_err(|err| StatsError::from_sqlite(&err))?;
+        let mode = enable_wal_mode(conn)?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(StatsError::storage(format!(
                 "expected SQLite WAL journal_mode, got `{mode}`"
@@ -33,22 +49,56 @@ pub(crate) fn configure_pragmas(conn: &Connection, file_backed: bool) -> Result<
     .map_err(|err| StatsError::from_sqlite(&err))
 }
 
-/// Initialize or validate the stats schema, indexes, and dirty-marking rollup triggers.
-pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), StatsError> {
-    conn.execute_batch(SCHEMA_SQL)
+fn enable_wal_mode(conn: &Connection) -> Result<String, StatsError> {
+    let started = Instant::now();
+    for attempt in 0..MAX_WAL_TRANSITION_ATTEMPTS {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
+            Ok(mode) => return Ok(mode),
+            Err(err)
+                if is_sqlite_busy_or_locked(&err)
+                    && attempt.saturating_add(1) < MAX_WAL_TRANSITION_ATTEMPTS
+                    && started.elapsed() < WAL_TRANSITION_TIMEOUT =>
+            {
+                thread::sleep(WAL_TRANSITION_RETRY_PAUSE);
+            }
+            Err(err) => return Err(StatsError::from_sqlite(&err)),
+        }
+    }
+    Err(StatsError::storage(
+        "timed out waiting for SQLite WAL journal_mode transition",
+    ))
+}
+
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Initialize or validate the stats schema, indexes, and dirty-marking rollup triggers inside an
+/// atomic `BEGIN IMMEDIATE` transaction so concurrent openers cannot race on `stats_meta` and real
+/// `SQLite` errors never masquerade as a missing schema version (`CS-34`).
+pub(crate) fn initialize_schema(conn: &mut Connection) -> Result<(), StatsError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| StatsError::from_sqlite(&err))?;
 
-    let stored: Option<String> = conn
+    tx.execute_batch(SCHEMA_SQL)
+        .map_err(|err| StatsError::from_sqlite(&err))?;
+
+    let stored: Option<String> = tx
         .query_row(
             "SELECT value FROM stats_meta WHERE key = 'schema_version'",
             [],
             |row| row.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|err| StatsError::from_sqlite(&err))?;
 
     match stored {
         None => {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO stats_meta (key, value) VALUES ('schema_version', ?1)",
                 params![STATS_SCHEMA_VERSION.to_string()],
             )
@@ -66,7 +116,7 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), StatsError> {
         }
     }
 
-    Ok(())
+    tx.commit().map_err(|err| StatsError::from_sqlite(&err))
 }
 
 /// Convert `u64` to `SQLite` signed `i64` fail-closed (`CS-36`).
@@ -368,3 +418,81 @@ BEGIN
     );
 END;
 ";
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+        time::Duration,
+    };
+
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use super::{configure_pragmas, initialize_schema};
+    use crate::error::StatsError;
+
+    #[test]
+    fn initialize_schema_fails_closed_on_sqlite_query_errors() {
+        // Non-TEXT value in stats_meta causes InvalidColumnType, which must surface rather than
+        // masquerading as a missing schema_version row.
+        let mut blob_conn = Connection::open_in_memory().unwrap();
+        blob_conn
+            .execute_batch(
+                "CREATE TABLE stats_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO stats_meta (key, value) VALUES ('schema_version', X'DEADBEEF');",
+            )
+            .unwrap();
+        let blob_err = initialize_schema(&mut blob_conn).unwrap_err();
+        assert!(
+            matches!(blob_err, StatsError::Storage(ref msg) if !msg.contains("UNIQUE constraint")),
+            "expected column type storage error, got: {blob_err:?}"
+        );
+
+        // Broken stats_meta view causes a query error that must not be swallowed.
+        let mut view_conn = Connection::open_in_memory().unwrap();
+        view_conn
+            .execute_batch("CREATE VIEW stats_meta AS SELECT value FROM nonexistent_table;")
+            .unwrap();
+        assert!(matches!(
+            initialize_schema(&mut view_conn),
+            Err(StatsError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn configure_pragmas_retries_wal_transition_under_transient_lock() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("wal-retry.db");
+
+        let holder = Connection::open(&db_path).unwrap();
+        holder
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE seed (id INTEGER PRIMARY KEY);
+                 BEGIN EXCLUSIVE;",
+            )
+            .unwrap();
+
+        let ready = Arc::new(Barrier::new(2));
+        let releaser_ready = Arc::clone(&ready);
+        let releaser = thread::spawn(move || {
+            releaser_ready.wait();
+            thread::sleep(Duration::from_millis(60));
+            holder.execute_batch("COMMIT;").unwrap();
+            drop(holder);
+        });
+
+        ready.wait();
+        let waiter = Connection::open(&db_path).unwrap();
+        configure_pragmas(&waiter, true).unwrap();
+        let mode: String = waiter
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"));
+
+        drop(waiter);
+        releaser.join().unwrap();
+    }
+}

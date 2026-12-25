@@ -393,12 +393,7 @@ fn scan_auth_item(text: &str) -> usize {
 
     let mut len = 0usize;
     for ch in text.chars() {
-        if ch.is_ascii_alphanumeric()
-            || matches!(
-                ch,
-                '_' | '-' | '.' | '+' | '/' | '=' | ':' | '~' | ';' | '@' | '%' | '$' | '!' | '*'
-            )
-        {
+        if is_secret_value_char(ch) || ch == ';' {
             len = len.saturating_add(ch.len_utf8());
             if ch == '=' {
                 if let Some(after_eq) = text.get(len..) {
@@ -563,12 +558,7 @@ fn scan_cookie_header_value(text: &str) -> usize {
 fn scan_cookie_item(text: &str) -> usize {
     let mut len = 0usize;
     for ch in text.chars() {
-        if ch.is_ascii_alphanumeric()
-            || matches!(
-                ch,
-                '_' | '-' | '.' | '+' | '/' | '=' | ':' | '~' | '%' | '!' | '@' | '$' | '*'
-            )
-        {
+        if is_secret_value_char(ch) {
             len = len.saturating_add(ch.len_utf8());
             if ch == '=' {
                 if let Some(after_eq) = text.get(len..) {
@@ -655,14 +645,21 @@ fn count_leading_spaces(text: &str) -> usize {
 fn scan_secret_value(text: &str) -> usize {
     let mut len = 0usize;
     for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+' | '/' | '=' | ':' | '~')
-        {
+        if is_secret_value_char(ch) {
             len = len.saturating_add(ch.len_utf8());
         } else {
             break;
         }
     }
     strip_trailing_sentence_punct(text, len)
+}
+
+const fn is_secret_value_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '_' | '-' | '.' | '+' | '/' | '=' | ':' | '~' | '%' | '@' | '!' | '$' | '*'
+        )
 }
 
 fn strip_trailing_sentence_punct(text: &str, len: usize) -> usize {

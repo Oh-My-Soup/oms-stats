@@ -82,7 +82,7 @@ impl TurnAccumulator {
         Self::add_checked_u128(&mut self.output_tokens, row.output_tokens, "output_tokens")?;
         Self::add_checked_u128(
             &mut self.cached_input_tokens,
-            row.cached_input_tokens,
+            row.cached_input_tokens.min(row.input_tokens),
             "cached_input_tokens",
         )?;
         Self::add_checked_u128(
@@ -696,6 +696,13 @@ pub(crate) fn query_time_series_conn(
     let mut buckets: BTreeMap<u64, (String, TurnAccumulator)> = BTreeMap::new();
     visit_turn_slices(conn, filter, |slice| {
         let (bucket_start, label) = bucket_for_timestamp(slice.bucket_or_ts_ms, granularity);
+        if !buckets.contains_key(&bucket_start) && buckets.len() >= MAX_BREAKDOWN_GROUPS {
+            return Err(StatsError::LimitExceeded {
+                resource: "time_series_buckets",
+                observed: u64::try_from(buckets.len().saturating_add(1)).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_BREAKDOWN_GROUPS).unwrap_or(u64::MAX),
+            });
+        }
         let entry = buckets
             .entry(bucket_start)
             .or_insert_with(|| (label, TurnAccumulator::default()));

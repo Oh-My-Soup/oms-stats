@@ -574,3 +574,76 @@ async fn preview_server_rejects_duplicate_host_malformed_header_names_and_portle
 
     server.shutdown().await;
 }
+
+#[test]
+fn dashboard_renderer_aborts_incrementally_when_large_traces_exceed_html_byte_cap() {
+    use oms_stats::{MAX_DASHBOARD_HTML_BYTES, MAX_DASHBOARD_TRACES, MAX_TRACE_SPANS, StatsError};
+
+    let store = StatsStore::open_in_memory().unwrap();
+    let snapshot = store
+        .build_dashboard_snapshot(&StatsFilter::default(), TimeGranularity::Daily, 5)
+        .unwrap();
+
+    let mut builder = TraceWaterfallBuilder::new(SessionId::new(99)).with_title("dense-trace");
+    builder
+        .add_track(TraceTrackInput {
+            id: TrackId::new("main").unwrap(),
+            parent_track_id: None,
+            label: "Main Agent".to_owned(),
+            agent_name: None,
+            model: None,
+        })
+        .unwrap();
+    for idx in 0..MAX_TRACE_SPANS {
+        let offset = u64::try_from(idx).unwrap() * 5;
+        builder
+            .add_span(TraceSpanInput {
+                id: SpanId::new(format!("sp-{idx}")).unwrap(),
+                parent_id: None,
+                track_id: TrackId::new("main").unwrap(),
+                kind: TraceSpanKind::Tool,
+                label: format!("tool execution step {idx}"),
+                detail: Some(format!("span detail payload {idx}")),
+                start_unix_ms: SAMPLE_TS_MS + offset,
+                end_unix_ms: SAMPLE_TS_MS + offset + 4,
+                ttft_ms: None,
+                tokens: None,
+                cost_micro_usd: None,
+                tool_name: None,
+                is_error: false,
+                unterminated: false,
+                child_track_id: None,
+            })
+            .unwrap();
+    }
+    let trace = builder.build().unwrap();
+    let traces = vec![trace; MAX_DASHBOARD_TRACES];
+
+    let err = render_dashboard_html(&DashboardRenderInput {
+        title: "Large Multi-Trace Dashboard".to_owned(),
+        snapshot,
+        traces,
+        generated_at_unix_ms: SAMPLE_TS_MS,
+    })
+    .unwrap_err();
+
+    match err {
+        StatsError::LimitExceeded {
+            resource,
+            observed,
+            max,
+        } => {
+            let cap_u64 = u64::try_from(MAX_DASHBOARD_HTML_BYTES).unwrap();
+            assert_eq!(resource, "dashboard_html_bytes");
+            assert_eq!(max, cap_u64);
+            assert!(observed > cap_u64);
+            // Incremental span/trace cap enforcement aborts immediately upon crossing 8 MiB
+            // instead of materializing all 32 traces (~160+ MiB).
+            assert!(
+                observed < cap_u64 + 64 * 1024,
+                "expected incremental abort near {cap_u64}, observed {observed}"
+            );
+        }
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+}

@@ -4,15 +4,20 @@ use oms_sdk::sanitize_terminal_text;
 
 use crate::{
     aiu::format_micro_usd,
+    redact::redact_secrets,
     tokenizer::{TokenCostEstimate, TokenEncoding, TokenSource, ToksReport},
 };
+
+fn sanitize_and_redact(text: &str) -> String {
+    redact_secrets(&sanitize_terminal_text(text))
+}
 
 /// Render a compact, terminal-safe ASCII table matching `oms toks` output.
 pub fn format_toks_table(report: &ToksReport) -> String {
     let source_label = match &report.source {
         TokenSource::Text => "text".to_owned(),
         TokenSource::Stdin => "stdin".to_owned(),
-        TokenSource::File { label } => sanitize_terminal_text(label),
+        TokenSource::File { label } => sanitize_and_redact(label),
     };
 
     let baseline = report
@@ -21,15 +26,27 @@ pub fn format_toks_table(report: &ToksReport) -> String {
         .find(|row| row.encoding == TokenEncoding::O200kBase)
         .map_or(0, |row| row.tokens);
 
-    let models_width = report
+    let safe_rows: Vec<(String, String, TokenEncoding, u64)> = report
         .encodings
         .iter()
-        .map(|row| row.model_families.len())
+        .map(|row| {
+            (
+                sanitize_and_redact(&row.name),
+                sanitize_and_redact(&row.model_families),
+                row.encoding,
+                row.tokens,
+            )
+        })
+        .collect();
+
+    let models_width = safe_rows
+        .iter()
+        .map(|(_, families, _, _)| families.len())
         .max()
         .unwrap_or(10)
         .saturating_add(2);
 
-    let mut lines = Vec::with_capacity(report.encodings.len().saturating_add(6));
+    let mut lines = Vec::with_capacity(safe_rows.len().saturating_add(6));
     lines.push(format!("input  {source_label}"));
     lines.push(format!(
         "size   {} · {} chars · {} lines",
@@ -43,12 +60,12 @@ pub fn format_toks_table(report: &ToksReport) -> String {
         "encoding", "models", "tokens", "chars/tok", "vs o200k",
     ));
 
-    for row in &report.encodings {
-        let ratio = if row.tokens > 0 {
+    for (name, families, encoding, tokens) in safe_rows {
+        let ratio = if tokens > 0 {
             let scaled = u128::from(report.chars)
                 .saturating_mul(100)
-                .saturating_add(u128::from(row.tokens) / 2)
-                / u128::from(row.tokens);
+                .saturating_add(u128::from(tokens) / 2)
+                / u128::from(tokens);
             let whole = scaled / 100;
             let frac = scaled % 100;
             format!("{whole}.{frac:02}")
@@ -56,15 +73,14 @@ pub fn format_toks_table(report: &ToksReport) -> String {
             "-".to_owned()
         };
 
-        let delta = if row.encoding == TokenEncoding::O200kBase || baseline == 0 {
+        let delta = if encoding == TokenEncoding::O200kBase || baseline == 0 {
             "-".to_owned()
         } else {
-            format_delta_percent(row.tokens, baseline)
+            format_delta_percent(tokens, baseline)
         };
 
         lines.push(format!(
-            "{:<16}{:<models_width$}{:>10}{:>11}{:>10}",
-            row.name, row.model_families, row.tokens, ratio, delta,
+            "{name:<16}{families:<models_width$}{tokens:>10}{ratio:>11}{delta:>10}",
         ));
     }
 
@@ -73,8 +89,8 @@ pub fn format_toks_table(report: &ToksReport) -> String {
 
 /// Format a compact single-line summary for a [`TokenCostEstimate`].
 pub fn format_cost_estimate_line(estimate: &TokenCostEstimate) -> String {
-    let provider = sanitize_terminal_text(&estimate.provider);
-    let model = sanitize_terminal_text(&estimate.model_id);
+    let provider = sanitize_and_redact(&estimate.provider);
+    let model = sanitize_and_redact(&estimate.model_id);
     let ctx_part = match (
         estimate.context_window_tokens,
         estimate.context_utilization_bps,

@@ -12,17 +12,17 @@ use std::{
 };
 
 pub use escape::escape_html;
+pub(crate) use escape::escape_redacted_html;
 use oms_platform_user::private;
 
 use crate::{
     aiu::{format_micro_usd, format_nano_aiu},
-    dashboard::{
-        escape::escape_redacted_html,
-        svg::{render_model_share_svg, render_time_series_svg, render_trace_waterfall_svg},
+    dashboard::svg::{
+        render_model_share_svg, render_time_series_svg, write_trace_waterfall_svg_bounded,
     },
     error::StatsError,
     store::{DashboardSnapshot, calendar::format_utc_timestamp},
-    trace::{AsciiWaterfallOptions, TraceWaterfall},
+    trace::{AsciiWaterfallOptions, TraceWaterfall, write_waterfall_ascii_escaped_bounded},
 };
 
 /// Strict Content-Security-Policy embedded in every generated dashboard document and HTTP
@@ -54,13 +54,32 @@ fn push_fmt(buf: &mut String, args: fmt::Arguments<'_>) {
     }
 }
 
+pub(crate) fn check_html_byte_limit(observed: usize, max_bytes: usize) -> Result<(), StatsError> {
+    if observed > max_bytes {
+        return Err(StatsError::LimitExceeded {
+            resource: "dashboard_html_bytes",
+            observed: u64::try_from(observed).unwrap_or(u64::MAX),
+            max: u64::try_from(max_bytes).unwrap_or(u64::MAX),
+        });
+    }
+    Ok(())
+}
+
 /// Render a self-contained single-file HTML/CSS/SVG dashboard document.
 ///
 /// Guarantees:
 /// - Zero external CDN requests, external stylesheets, external fonts, or `<script>` tags.
 /// - Strict [`DASHBOARD_CSP`] `<meta>` policy (`default-src 'none'`).
 /// - Every dynamic string is redacted for credentials and strictly escaped against `XSS`.
+/// - Enforces [`MAX_DASHBOARD_HTML_BYTES`] incrementally while rendering traces and spans (`CS-37`).
 pub fn render_dashboard_html(input: &DashboardRenderInput) -> Result<String, StatsError> {
+    render_dashboard_html_with_limit(input, MAX_DASHBOARD_HTML_BYTES)
+}
+
+fn render_dashboard_html_with_limit(
+    input: &DashboardRenderInput,
+    max_bytes: usize,
+) -> Result<String, StatsError> {
     if input.traces.len() > MAX_DASHBOARD_TRACES {
         return Err(StatsError::LimitExceeded {
             resource: "dashboard_traces",
@@ -77,7 +96,7 @@ pub fn render_dashboard_html(input: &DashboardRenderInput) -> Result<String, Sta
     let generated_label = escape_html(&format_utc_timestamp(input.generated_at_unix_ms));
     let overall = &input.snapshot.overall;
 
-    let mut html = String::with_capacity(16_384);
+    let mut html = String::with_capacity(16_384.min(max_bytes));
     html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     push_fmt(
@@ -182,12 +201,15 @@ pub fn render_dashboard_html(input: &DashboardRenderInput) -> Result<String, Sta
     html.push_str("<section class=\"panel\"><h2>Recent Sessions</h2>\n");
     push_sessions_table(&mut html, &input.snapshot);
     html.push_str("</section>\n");
+    check_html_byte_limit(html.len(), max_bytes)?;
 
-    // Trace Waterfalls
+    // Trace Waterfalls (enforce the HTML byte cap incrementally per trace, track, marker, and span)
     if !input.traces.is_empty() {
         html.push_str("<section class=\"panel\"><h2>Trace Waterfalls</h2>\n");
+        check_html_byte_limit(html.len(), max_bytes)?;
         let ascii_opts = AsciiWaterfallOptions::default();
         for trace in &input.traces {
+            check_html_byte_limit(html.len(), max_bytes)?;
             let trace_title = trace
                 .title
                 .as_deref()
@@ -206,27 +228,21 @@ pub fn render_dashboard_html(input: &DashboardRenderInput) -> Result<String, Sta
                     format_micro_usd(trace.summary.total_cost_micro_usd, 4),
                 ),
             );
-            html.push_str(&render_trace_waterfall_svg(trace));
-            let ascii = escape_redacted_html(&trace.render_ascii(&ascii_opts));
-            push_fmt(
-                &mut html,
-                format_args!(
-                    "<details class=\"ascii-fold\"><summary>Compact Terminal View (/trace)</summary><pre>{ascii}</pre></details></article>\n"
-                ),
+            check_html_byte_limit(html.len(), max_bytes)?;
+            write_trace_waterfall_svg_bounded(&mut html, trace, max_bytes)?;
+            html.push_str(
+                "<details class=\"ascii-fold\"><summary>Compact Terminal View (/trace)</summary><pre>",
             );
+            check_html_byte_limit(html.len(), max_bytes)?;
+            write_waterfall_ascii_escaped_bounded(&mut html, trace, &ascii_opts, max_bytes)?;
+            html.push_str("</pre></details></article>\n");
+            check_html_byte_limit(html.len(), max_bytes)?;
         }
         html.push_str("</section>\n");
     }
 
     html.push_str("</main>\n</body>\n</html>\n");
-
-    if html.len() > MAX_DASHBOARD_HTML_BYTES {
-        return Err(StatsError::LimitExceeded {
-            resource: "dashboard_html_bytes",
-            observed: u64::try_from(html.len()).unwrap_or(u64::MAX),
-            max: u64::try_from(MAX_DASHBOARD_HTML_BYTES).unwrap_or(u64::MAX),
-        });
-    }
+    check_html_byte_limit(html.len(), max_bytes)?;
 
     Ok(html)
 }
@@ -502,3 +518,86 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   padding: 10px; overflow-x: auto; font-size: 11px; line-height: 1.4;
 }
 ";
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::SessionId;
+
+    use super::{DashboardRenderInput, render_dashboard_html_with_limit};
+    use crate::{
+        error::StatsError,
+        ids::{SpanId, TrackId},
+        store::{DashboardSnapshot, TimeGranularity, UsageRollup},
+        trace::{TraceSpanInput, TraceSpanKind, TraceTrackInput, TraceWaterfallBuilder},
+    };
+
+    #[test]
+    fn render_dashboard_html_aborts_incrementally_at_span_byte_limit() {
+        let mut builder = TraceWaterfallBuilder::new(SessionId::new(1)).with_title("bounded-trace");
+        builder
+            .add_track(TraceTrackInput {
+                id: TrackId::new("main").unwrap(),
+                parent_track_id: None,
+                label: "Main Agent".to_owned(),
+                agent_name: None,
+                model: None,
+            })
+            .unwrap();
+        for idx in 0_u64..500 {
+            builder
+                .add_span(TraceSpanInput {
+                    id: SpanId::new(format!("span-{idx}")).unwrap(),
+                    parent_id: None,
+                    track_id: TrackId::new("main").unwrap(),
+                    kind: TraceSpanKind::Tool,
+                    label: format!("run tool operation number {idx}"),
+                    detail: Some(format!("detailed payload for span {idx}")),
+                    start_unix_ms: 1_780_000_000_000 + idx * 10,
+                    end_unix_ms: 1_780_000_000_000 + idx * 10 + 9,
+                    ttft_ms: None,
+                    tokens: None,
+                    cost_micro_usd: None,
+                    tool_name: None,
+                    is_error: false,
+                    unterminated: false,
+                    child_track_id: None,
+                })
+                .unwrap();
+        }
+        let trace = builder.build().unwrap();
+        let input = DashboardRenderInput {
+            title: "Incremental Cap".to_owned(),
+            snapshot: DashboardSnapshot {
+                overall: UsageRollup::default(),
+                granularity: TimeGranularity::Daily,
+                time_series: Vec::new(),
+                by_model: Vec::new(),
+                by_provider: Vec::new(),
+                by_project: Vec::new(),
+                by_tool: Vec::new(),
+                recent_sessions: Vec::new(),
+            },
+            traces: vec![trace],
+            generated_at_unix_ms: 1_780_000_010_000,
+        };
+
+        let cap = 32 * 1024;
+        let err = render_dashboard_html_with_limit(&input, cap).unwrap_err();
+        match err {
+            StatsError::LimitExceeded {
+                resource,
+                observed,
+                max,
+            } => {
+                assert_eq!(resource, "dashboard_html_bytes");
+                assert_eq!(max, cap as u64);
+                assert!(observed > cap as u64);
+                assert!(
+                    observed < (cap + 8 * 1024) as u64,
+                    "expected incremental abort near cap ({cap}), observed {observed}"
+                );
+            }
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+    }
+}
