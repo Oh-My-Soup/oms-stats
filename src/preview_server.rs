@@ -4,8 +4,11 @@
 //! # Security Model (RFC-0001 / RFC-0002)
 //! - Strictly binds only to `127.0.0.1` (IPv4 loopback) on an ephemeral port by default; wildcard
 //!   or remote interfaces are impossible by construction.
-//! - Rejects DNS-rebinding attempts by validating that the HTTP `Host` header matches
-//!   `127.0.0.1` or `localhost` (with optional bound port) and returning `403 Forbidden` otherwise.
+//! - Rejects DNS-rebinding attempts by validating that the HTTP `Host` header appears exactly
+//!   once, uses valid RFC 9112 §5.1 header-name syntax (no whitespace before `:`), and matches
+//!   `127.0.0.1:<bound_port>` or `localhost:<bound_port>` (allowing portless loopback `Host` only
+//!   when bound to default HTTP port `80`), returning `400 Bad Request` on duplicate/malformed
+//!   headers and `403 Forbidden` on disallowed hosts.
 //! - Emits strict security headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`,
 //!   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`) and zero
 //!   CORS headers.
@@ -229,13 +232,41 @@ async fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     };
 
-    let mut lines = header_text.split("\r\n");
+    let Some((header_block, _trailing)) = header_text.split_once("\r\n\r\n") else {
+        write_response(
+            &mut stream,
+            state.conn_timeout,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"incomplete HTTP request headers\n",
+            false,
+        )
+        .await;
+        return;
+    };
+
+    let mut lines = header_block.split("\r\n");
     let Some(request_line) = lines.next() else {
         return;
     };
+    if request_line
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n')
+    {
+        write_response(
+            &mut stream,
+            state.conn_timeout,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"malformed request line\n",
+            false,
+        )
+        .await;
+        return;
+    }
     let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(raw_target), Some(version)) =
-        (parts.next(), parts.next(), parts.next())
+    let (Some(method), Some(raw_target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         write_response(
             &mut stream,
@@ -266,10 +297,56 @@ async fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("host") {
-                host_header = Some(value.trim());
+        if line.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+            write_response(
+                &mut stream,
+                state.conn_timeout,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                b"malformed header line\n",
+                false,
+            )
+            .await;
+            return;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            write_response(
+                &mut stream,
+                state.conn_timeout,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                b"malformed header line\n",
+                false,
+            )
+            .await;
+            return;
+        };
+        if !is_valid_header_name(name) {
+            write_response(
+                &mut stream,
+                state.conn_timeout,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                b"invalid header field name\n",
+                false,
+            )
+            .await;
+            return;
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                write_response(
+                    &mut stream,
+                    state.conn_timeout,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"duplicate host header\n",
+                    false,
+                )
+                .await;
+                return;
             }
+            host_header = Some(trim_http_ows(value));
         }
     }
 
@@ -433,27 +510,107 @@ async fn write_response(
     }
 }
 
-/// Strictly permit only loopback `Host` header values matching `127.0.0.1` or `localhost`
-/// (optionally suffixed with `:<bound_port>`). Rejects public hostnames and mismatched ports to
-/// prevent DNS-rebinding attacks.
+/// Validate RFC 9110 §5.6.2 HTTP token (`tchar`) syntax for header field names, forbidding
+/// leading/trailing whitespace before `:` per RFC 9112 §5.1.
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Strip RFC 9110 optional whitespace (`SP` / `HTAB`) around a header field value.
+fn trim_http_ows(value: &str) -> &str {
+    value.trim_matches(|ch: char| ch == ' ' || ch == '\t')
+}
+
+/// Strictly permit only loopback `Host` header values matching `127.0.0.1:<bound_port>` or
+/// `localhost:<bound_port>` (accepting a portless `127.0.0.1` / `localhost` only when
+/// `bound_port == 80`, the default HTTP port per RFC 9110 §7.2). Rejects public hostnames,
+/// mismatched/missing ports on non-80 listeners, and malformed host syntax to prevent
+/// DNS-rebinding attacks.
 pub(crate) fn is_allowed_loopback_host(host: &str, bound_port: u16) -> bool {
-    let trimmed = host.trim();
-    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('@') {
+    let trimmed = trim_http_ows(host);
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
         return false;
     }
-    let (name, port_opt) = match trimmed.rsplit_once(':') {
+    let (name, effective_port) = match trimmed.rsplit_once(':') {
         Some((left, right)) => {
+            if right.is_empty()
+                || !right.bytes().all(|byte| byte.is_ascii_digit())
+                || (right.len() > 1 && right.starts_with('0'))
+            {
+                return false;
+            }
             let Ok(parsed_port) = right.parse::<u16>() else {
                 return false;
             };
-            (left, Some(parsed_port))
+            (left, parsed_port)
         }
-        None => (trimmed, None),
+        None => (trimmed, 80),
     };
-    if let Some(port) = port_opt {
-        if port != bound_port {
-            return false;
-        }
+    if effective_port != bound_port {
+        return false;
     }
     name.eq_ignore_ascii_case("127.0.0.1") || name.eq_ignore_ascii_case("localhost")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_loopback_host, is_valid_header_name};
+
+    #[test]
+    fn loopback_host_validation_requires_port_for_non_default_listeners() {
+        // Default HTTP port 80 permits both portless and explicit :80 loopback hosts.
+        assert!(is_allowed_loopback_host("127.0.0.1", 80));
+        assert!(is_allowed_loopback_host("localhost", 80));
+        assert!(is_allowed_loopback_host("LOCALHOST", 80));
+        assert!(is_allowed_loopback_host("127.0.0.1:80", 80));
+        assert!(is_allowed_loopback_host("localhost:80", 80));
+        assert!(!is_allowed_loopback_host("127.0.0.1:8080", 80));
+
+        // Non-80 ephemeral ports reject portless Host headers and non-canonical port syntax.
+        assert!(is_allowed_loopback_host("127.0.0.1:8080", 8080));
+        assert!(is_allowed_loopback_host("localhost:8080", 8080));
+        assert!(!is_allowed_loopback_host("127.0.0.1", 8080));
+        assert!(!is_allowed_loopback_host("localhost", 8080));
+        assert!(!is_allowed_loopback_host("127.0.0.1:+8080", 8080));
+        assert!(!is_allowed_loopback_host("127.0.0.1:08080", 8080));
+        assert!(!is_allowed_loopback_host("127.0.0.1: 8080", 8080));
+        assert!(!is_allowed_loopback_host("evil.example:8080", 8080));
+    }
+
+    #[test]
+    fn header_name_validation_rejects_whitespace_and_invalid_tokens() {
+        assert!(is_valid_header_name("Host"));
+        assert!(is_valid_header_name("X-Custom-Header"));
+        assert!(!is_valid_header_name(""));
+        assert!(!is_valid_header_name("Host "));
+        assert!(!is_valid_header_name(" Host"));
+        assert!(!is_valid_header_name("Host\t"));
+        assert!(!is_valid_header_name("Bad Header"));
+    }
 }

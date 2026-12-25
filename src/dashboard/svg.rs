@@ -8,7 +8,10 @@ use std::fmt::{self, Write};
 
 use crate::{
     aiu::format_micro_usd,
-    dashboard::escape::escape_redacted_html,
+    dashboard::escape::{
+        escape_html, escape_redacted_html, escape_redacted_truncated_html, truncate_chars,
+    },
+    redact::redact_secrets,
     store::{ModelBreakdown, TimeSeriesBucket},
     trace::{TraceSpanKind, TraceWaterfall},
 };
@@ -185,9 +188,9 @@ pub(crate) fn render_model_share_svg(models: &[ModelBreakdown]) -> String {
         };
         let bar_w = scale_u128_to_u32(metric, max_metric, bar_max_width).max(2);
         let raw_name = format!("{}/{}", item.provider.as_str(), item.model.as_str());
-        let short_name = truncate_chars(&raw_name, 30);
-        let safe_name = escape_redacted_html(&short_name);
-        let full_safe_name = escape_redacted_html(&raw_name);
+        let redacted_name = redact_secrets(&raw_name);
+        let safe_name = escape_html(&truncate_chars(&redacted_name, 30));
+        let full_safe_name = escape_html(&redacted_name);
         let value_label = if any_cost {
             format_micro_usd(item.usage.cost.total_micro_usd, 4)
         } else {
@@ -280,7 +283,7 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
         let indent_px = u32::try_from(track.depth.min(6))
             .unwrap_or(0)
             .saturating_mul(12);
-        let safe_track = escape_redacted_html(&truncate_chars(&track.label, 30));
+        let safe_track = escape_redacted_truncated_html(&track.label, 30);
         push_fmt(
             &mut svg,
             format_args!(
@@ -319,7 +322,7 @@ pub(crate) fn render_trace_waterfall_svg(waterfall: &TraceWaterfall) -> String {
                 .saturating_mul(10);
             let crit_prefix = if span.on_critical_path { "* " } else { "" };
             let raw_row_label = format!("{crit_prefix}[{}] {}", span.kind.short_tag(), span.label);
-            let safe_label = escape_redacted_html(&truncate_chars(&raw_row_label, 30));
+            let safe_label = escape_redacted_truncated_html(&raw_row_label, 30);
 
             let rel_start = span.start_unix_ms.saturating_sub(start_ms);
             let rel_end = span.end_unix_ms.saturating_sub(start_ms);
@@ -440,15 +443,4 @@ fn format_compact_u128(value: u128) -> String {
     } else {
         value.to_string()
     }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars <= 3 {
-        return text.chars().take(max_chars).collect();
-    }
-    let prefix: String = text.chars().take(max_chars.saturating_sub(3)).collect();
-    format!("{prefix}...")
 }

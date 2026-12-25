@@ -273,14 +273,12 @@ impl StatsStore {
 
     /// Return overall aggregated turn metrics matching `filter`.
     pub fn query_overall(&self, filter: &StatsFilter) -> Result<UsageRollup, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_overall_conn(conn, filter))
+        self.with_fresh_snapshot(|conn| query_overall_conn(conn, filter))
     }
 
     /// Return per-`(provider, model)` breakdowns ordered by total USD cost descending.
     pub fn query_by_model(&self, filter: &StatsFilter) -> Result<Vec<ModelBreakdown>, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_by_model_conn(conn, filter))
+        self.with_fresh_snapshot(|conn| query_by_model_conn(conn, filter))
     }
 
     /// Return per-provider breakdowns ordered by total USD cost descending.
@@ -288,8 +286,7 @@ impl StatsStore {
         &self,
         filter: &StatsFilter,
     ) -> Result<Vec<ProviderBreakdown>, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_by_provider_conn(conn, filter))
+        self.with_fresh_snapshot(|conn| query_by_provider_conn(conn, filter))
     }
 
     /// Return per-project breakdowns ordered by total USD cost descending.
@@ -297,15 +294,13 @@ impl StatsStore {
         &self,
         filter: &StatsFilter,
     ) -> Result<Vec<ProjectBreakdown>, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_by_project_conn(conn, filter))
+        self.with_fresh_snapshot(|conn| query_by_project_conn(conn, filter))
     }
 
     /// Return per-tool call counts, error rates, latencies, and payload bytes ordered by call
     /// count descending.
     pub fn query_by_tool(&self, filter: &StatsFilter) -> Result<Vec<ToolBreakdown>, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_by_tool_conn(conn, filter))
+        self.with_fresh_snapshot(|conn| query_by_tool_conn(conn, filter))
     }
 
     /// Return chronological hourly, daily, weekly, or monthly usage time series.
@@ -314,8 +309,7 @@ impl StatsStore {
         filter: &StatsFilter,
         granularity: TimeGranularity,
     ) -> Result<Vec<TimeSeriesBucket>, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_time_series_conn(conn, filter, granularity))
+        self.with_fresh_snapshot(|conn| query_time_series_conn(conn, filter, granularity))
     }
 
     /// Return materialized per-session rollups matching `filter`, ordered by most recent activity
@@ -325,8 +319,9 @@ impl StatsStore {
         filter: &StatsFilter,
         limit: usize,
     ) -> Result<Vec<SessionRollup>, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_sessions_conn(conn, filter, limit.min(MAX_SESSION_LIST_LIMIT)))
+        self.with_fresh_snapshot(|conn| {
+            query_sessions_conn(conn, filter, limit.min(MAX_SESSION_LIST_LIMIT))
+        })
     }
 
     /// Look up one session's materialized rollup by [`SessionId`].
@@ -334,8 +329,7 @@ impl StatsStore {
         &self,
         session_id: SessionId,
     ) -> Result<Option<SessionRollup>, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| query_session_by_id_conn(conn, session_id))
+        self.with_fresh_snapshot(|conn| query_session_by_id_conn(conn, session_id))
     }
 
     /// Build a complete [`DashboardSnapshot`] covering overall metrics, time series, model,
@@ -346,8 +340,7 @@ impl StatsStore {
         granularity: TimeGranularity,
         recent_sessions_limit: usize,
     ) -> Result<DashboardSnapshot, StatsError> {
-        self.ensure_rollups_fresh()?;
-        self.with_conn(|conn| {
+        self.with_fresh_snapshot(|conn| {
             Ok(DashboardSnapshot {
                 overall: query_overall_conn(conn, filter)?,
                 granularity,
@@ -365,28 +358,43 @@ impl StatsStore {
         })
     }
 
-    fn ensure_rollups_fresh(&self) -> Result<(), StatsError> {
-        let has_dirty = self.with_conn(|conn| {
-            let dirty_h: i64 = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM rollup_dirty_hours)",
-                    [],
-                    |row| row.get(0),
-                )
+    /// Perform rollup dirty-check, conditional refresh, and `action` under a single connection
+    /// mutex acquisition and transactional `SQLite` snapshot so writers on cloned handles or
+    /// concurrent connections cannot interleave between rollup refresh and hybrid raw+rollup scans.
+    fn with_fresh_snapshot<T>(
+        &self,
+        action: impl FnOnce(&Connection) -> Result<T, StatsError>,
+    ) -> Result<T, StatsError> {
+        let (output, refreshed) = self.with_conn_mut(|conn| {
+            {
+                let read_tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .map_err(|err| StatsError::from_sqlite(&err))?;
+                if !has_dirty_rollups(&read_tx)? {
+                    let result = action(&read_tx)?;
+                    read_tx
+                        .commit()
+                        .map_err(|err| StatsError::from_sqlite(&err))?;
+                    return Ok((result, false));
+                }
+                // Drop `read_tx` before opening an `IMMEDIATE` write transaction so SQLite honors
+                // `busy_timeout` instead of rejecting a read-to-write transaction upgrade.
+            }
+
+            let write_tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StatsError::from_sqlite(&err))?;
-            let dirty_s: i64 = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM rollup_dirty_sessions)",
-                    [],
-                    |row| row.get(0),
-                )
+            let _ = refresh_dirty_rollups_tx(&write_tx)?;
+            let result = action(&write_tx)?;
+            write_tx
+                .commit()
                 .map_err(|err| StatsError::from_sqlite(&err))?;
-            Ok(dirty_h != 0 || dirty_s != 0)
+            Ok((result, true))
         })?;
-        if has_dirty {
-            let _ = self.refresh_rollups()?;
+        if refreshed {
+            self.harden_sidecars_best_effort();
         }
-        Ok(())
+        Ok(output)
     }
 
     fn with_conn<T>(
@@ -424,6 +432,27 @@ impl StatsStore {
             }
         }
     }
+}
+
+fn has_dirty_rollups(conn: &Connection) -> Result<bool, StatsError> {
+    let dirty_hours: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM rollup_dirty_hours)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| StatsError::from_sqlite(&err))?;
+    if dirty_hours != 0 {
+        return Ok(true);
+    }
+    let dirty_sessions: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM rollup_dirty_sessions)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| StatsError::from_sqlite(&err))?;
+    Ok(dirty_sessions != 0)
 }
 
 fn upsert_turn_tx(

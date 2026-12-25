@@ -4,18 +4,14 @@
 mod format;
 mod scanner;
 
-use std::{
-    fs::{self, File},
-    io::Read,
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 pub use format::{format_cost_estimate_line, format_toks_table};
 use oms_contracts::{RelativeResourcePath, TokenUsage};
 use oms_model_catalog::{
     CostBreakdown, ModelPricing, PricingCalculator, bundled_catalog, normalize_provider_id,
 };
-use oms_platform_fs_safe::ConfinedRoot;
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 pub use scanner::TokenEncoding;
 use serde::{Deserialize, Serialize};
 
@@ -282,40 +278,64 @@ impl OfflineTokenizer {
     }
 
     /// Analyze a workspace-confined file through [`ConfinedRoot`] (`oms-platform-fs-safe`),
-    /// streaming in fixed `64 KiB` chunks with explicit byte capping (`CS-37`).
+    /// verifying descriptor metadata and streaming in fixed `64 KiB` chunks with explicit byte
+    /// capping (`CS-34`, `CS-37`).
     pub fn analyze_confined_file(
         &self,
         root: &ConfinedRoot,
         relative_path: &RelativeResourcePath,
     ) -> Result<ToksReport, StatsError> {
+        let label = relative_path.as_str();
         let file = root
-            .open_file_readonly(relative_path.as_str())
-            .map_err(|err| StatsError::io(err.to_string()))?;
-        self.analyze_reader(
-            file,
-            TokenSource::File {
-                label: relative_path.as_str().to_owned(),
-            },
-        )
+            .open_file_readonly(label)
+            .map_err(|err| map_fs_safe_error(&err, label))?;
+        self.analyze_opened_regular_file(file, label)
     }
 
-    /// Analyze a local file at `path`, refusing symlinks and directories and streaming in bounded
-    /// chunks (`CS-34`, `CS-37`).
+    /// Analyze a local regular file at `path` without check-then-use TOCTOU: opens the parent
+    /// directory and leaf through [`ConfinedRoot`] (`O_NOFOLLOW | O_NONBLOCK` + `fstat` on Unix;
+    /// `FILE_OPEN_REPARSE_POINT` + `FILE_TYPE_DISK` on Windows), verifies the open descriptor's
+    /// metadata (`is_file()` and `len() <= max_input_bytes`), and streams in bounded chunks
+    /// (`CS-34`, `CS-37`).
+    ///
+    /// Rejects symlinks, symlinked parent directories, directories, FIFOs (without blocking),
+    /// sockets, and device nodes (such as `/dev/zero`).
     pub fn analyze_file_path(&self, path: &Path) -> Result<ToksReport, StatsError> {
-        let meta = fs::symlink_metadata(path).map_err(|err| StatsError::from_io(&err))?;
-        if meta.file_type().is_symlink() {
-            return Err(StatsError::security_boundary(format!(
-                "refusing to tokenize symlink `{}`",
-                path.display()
-            )));
-        }
-        if meta.is_dir() {
+        let display = path.display().to_string();
+        let Some(file_name_os) = path.file_name() else {
             return Err(StatsError::invalid_input(
                 "path",
-                format!(
-                    "`{}` is a directory; pass a file or literal text",
-                    path.display()
-                ),
+                format!("`{display}` does not name a regular file; pass a file or literal text"),
+            ));
+        };
+        let Some(file_name) = file_name_os.to_str() else {
+            return Err(StatsError::invalid_input(
+                "path",
+                format!("`{display}` contains non-UTF-8 filename bytes"),
+            ));
+        };
+        let parent = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+
+        let root = ConfinedRoot::open(parent).map_err(|err| map_fs_safe_error(&err, &display))?;
+        let file = root
+            .open_file_readonly(file_name)
+            .map_err(|err| map_fs_safe_error(&err, &display))?;
+        self.analyze_opened_regular_file(file, &display)
+    }
+
+    fn analyze_opened_regular_file(
+        self,
+        file: File,
+        label: &str,
+    ) -> Result<ToksReport, StatsError> {
+        let meta = file.metadata().map_err(|err| StatsError::from_io(&err))?;
+        if !meta.file_type().is_file() {
+            return Err(StatsError::invalid_input(
+                "path",
+                format!("`{label}` is not a regular file; pass a regular file or literal text"),
             ));
         }
         if meta.len() > self.max_input_bytes {
@@ -325,11 +345,10 @@ impl OfflineTokenizer {
                 max: self.max_input_bytes,
             });
         }
-        let file = File::open(path).map_err(|err| StatsError::from_io(&err))?;
         self.analyze_reader(
             file,
             TokenSource::File {
-                label: path.display().to_string(),
+                label: label.to_owned(),
             },
         )
     }
@@ -433,6 +452,26 @@ impl OfflineTokenizer {
             context_utilization_bps,
             cost,
         })
+    }
+}
+
+fn map_fs_safe_error(err: &FsSafeError, label: &str) -> StatsError {
+    match err {
+        FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. } => {
+            StatsError::security_boundary(format!("refusing to tokenize `{label}`: {err}"))
+        }
+        FsSafeError::NotARegularFile { kind, .. } => StatsError::invalid_input(
+            "path",
+            format!("`{label}` is a {kind}, not a regular file; pass a file or literal text"),
+        ),
+        FsSafeError::NotADirectory { .. }
+        | FsSafeError::InvalidPath { .. }
+        | FsSafeError::AbsolutePathNotAllowed { .. }
+        | FsSafeError::PathTraversal { .. }
+        | FsSafeError::ReservedMetadataPath { .. } => {
+            StatsError::invalid_input("path", format!("invalid file path `{label}`: {err}"))
+        }
+        _ => StatsError::io(err.to_string()),
     }
 }
 

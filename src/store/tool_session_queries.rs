@@ -11,6 +11,7 @@ use crate::{
     aiu::{AiuSummary, format_micro_usd, format_nano_aiu},
     error::StatsError,
     ids::{ProjectKey, ToolName},
+    redact::redact_secrets,
     store::{
         plan::{MAX_BREAKDOWN_GROUPS, MAX_SESSION_LIST_LIMIT, QueryPlan, ratio_bps},
         schema::{i64_to_u64, i64_to_u128, u64_to_i64},
@@ -104,7 +105,7 @@ pub(crate) fn query_by_tool_conn(
     conn: &Connection,
     filter: &StatsFilter,
 ) -> Result<Vec<ToolBreakdown>, StatsError> {
-    let plan = QueryPlan::for_filter(filter)?;
+    let plan = QueryPlan::for_tool_filter(filter)?;
     let mut groups: BTreeMap<String, ToolAccumulator> = BTreeMap::new();
     let mut merge = |slice: ToolRowSlice| -> Result<(), StatsError> {
         if !groups.contains_key(&slice.tool_name) && groups.len() >= MAX_BREAKDOWN_GROUPS {
@@ -272,7 +273,7 @@ fn append_tool_filters(
     sql: &mut String,
     bind_vals: &mut Vec<Value>,
     filter: &StatsFilter,
-    allow_session: bool,
+    is_raw: bool,
 ) -> Result<(), StatsError> {
     if let Some(project) = &filter.project {
         sql.push_str(" AND project = ?");
@@ -286,13 +287,22 @@ fn append_tool_filters(
         sql.push_str(" AND model = ?");
         bind_vals.push(Value::Text(model.as_str().to_owned()));
     }
-    if allow_session {
+    if is_raw {
         if let Some(session_id) = filter.session_id {
             sql.push_str(" AND session_id = ?");
             bind_vals.push(Value::Integer(u64_to_i64(
                 session_id.as_u64(),
                 "session_id",
             )?));
+        }
+        if let Some(role) = filter.agent_role {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM turns t \
+                 WHERE t.session_id = tool_calls.session_id \
+                 AND t.record_id = tool_calls.record_id \
+                 AND t.agent_role = ?)",
+            );
+            bind_vals.push(Value::Text(role.as_str().to_owned()));
         }
     }
     Ok(())
@@ -495,8 +505,8 @@ pub fn format_stats_summary_text(snapshot: &DashboardSnapshot) -> String {
         lines.push(String::new());
         lines.push("Top Models:".to_owned());
         for row in snapshot.by_model.iter().take(10) {
-            let prov = sanitize_terminal_text(row.provider.as_str());
-            let model = sanitize_terminal_text(row.model.as_str());
+            let prov = redact_secrets(&sanitize_terminal_text(row.provider.as_str()));
+            let model = redact_secrets(&sanitize_terminal_text(row.model.as_str()));
             lines.push(format!(
                 "  {prov}/{model:<32} {:>6} turns  {:>10} tok  {:>12}",
                 row.usage.turn_count,
@@ -510,7 +520,7 @@ pub fn format_stats_summary_text(snapshot: &DashboardSnapshot) -> String {
         lines.push(String::new());
         lines.push("Top Tools:".to_owned());
         for row in snapshot.by_tool.iter().take(10) {
-            let tool = sanitize_terminal_text(row.tool_name.as_str());
+            let tool = redact_secrets(&sanitize_terminal_text(row.tool_name.as_str()));
             lines.push(format!(
                 "  {tool:<24} {:>6} calls  {:>5} err  avg {:>6}ms  max {:>6}ms",
                 row.call_count, row.error_count, row.avg_duration_ms, row.max_duration_ms,

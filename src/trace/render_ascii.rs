@@ -9,6 +9,7 @@ use oms_sdk::sanitize_terminal_text;
 
 use crate::{
     aiu::format_micro_usd,
+    redact::redact_secrets,
     trace::types::{TraceSpan, TraceSpanKind, TraceWaterfall},
 };
 
@@ -60,7 +61,7 @@ pub fn render_waterfall_ascii(
 
     let mut lines = Vec::new();
     let title_part = waterfall.title.as_deref().map_or_else(String::new, |raw| {
-        format!(" - {}", sanitize_terminal_text(raw))
+        format!(" - {}", redact_secrets(&sanitize_terminal_text(raw)))
     });
     lines.push(format!("Trace {}{}", waterfall.session_id, title_part));
 
@@ -97,14 +98,14 @@ pub fn render_waterfall_ascii(
 
     for track in &waterfall.tracks {
         let indent = "  ".repeat(track.depth.min(6));
-        let track_label = sanitize_terminal_text(&track.label);
+        let track_label = redact_secrets(&sanitize_terminal_text(&track.label));
         let lane_suffix = if track.lane_count > 1 {
             format!(" [{} parallel lanes]", track.lane_count)
         } else {
             String::new()
         };
         let model_suffix = track.model.as_deref().map_or_else(String::new, |mdl| {
-            format!(" ({})", sanitize_terminal_text(mdl))
+            format!(" ({})", redact_secrets(&sanitize_terminal_text(mdl)))
         });
         lines.push(format!(
             "{indent}@ {track_label}{model_suffix}{lane_suffix}"
@@ -120,7 +121,7 @@ pub fn render_waterfall_ascii(
             } else {
                 String::new()
             };
-            let clean_label = sanitize_terminal_text(&span.label);
+            let clean_label = redact_secrets(&sanitize_terminal_text(&span.label));
             let raw_left = format!(
                 "{span_indent}{crit_mark}{err_mark}[{}] {lane_prefix}{clean_label}",
                 span.kind.short_tag(),
@@ -141,7 +142,7 @@ pub fn render_waterfall_ascii(
                 let rel_ms = marker
                     .time_unix_ms
                     .saturating_sub(waterfall.started_at_unix_ms);
-                let clean_marker = sanitize_terminal_text(&marker.label);
+                let clean_marker = redact_secrets(&sanitize_terminal_text(&marker.label));
                 lines.push(format!(
                     "{indent}  +{rel_ms}ms [{}] {clean_marker}",
                     marker.kind.as_str(),
@@ -157,10 +158,10 @@ pub fn render_waterfall_ascii(
         let mut chain_parts = Vec::with_capacity(waterfall.critical_path.span_ids.len());
         for span_id in &waterfall.critical_path.span_ids {
             if let Some(span) = span_lookup.get(span_id.as_str()) {
-                let clean = sanitize_terminal_text(&span.label);
+                let clean = redact_secrets(&sanitize_terminal_text(&span.label));
                 chain_parts.push(format!("{clean} ({}ms)", span.duration_ms));
             } else {
-                chain_parts.push(sanitize_terminal_text(span_id.as_str()));
+                chain_parts.push(redact_secrets(&sanitize_terminal_text(span_id.as_str())));
             }
         }
         lines.push(format!("Critical path: {}", chain_parts.join(" -> ")));
@@ -170,7 +171,7 @@ pub fn render_waterfall_ascii(
         lines.push(String::new());
         lines.push("Tool Latency Breakdown:".to_owned());
         for stat in waterfall.summary.tool_stats.iter().take(10) {
-            let clean_tool = sanitize_terminal_text(&stat.tool_name);
+            let clean_tool = redact_secrets(&sanitize_terminal_text(&stat.tool_name));
             lines.push(format!(
                 "  {clean_tool:<24} {:>4} calls  {:>3} err  total {:>6}ms  max {:>6}ms",
                 stat.calls, stat.errors, stat.total_ms, stat.max_ms,

@@ -101,6 +101,10 @@ pub struct TurnUsageRecord {
     /// resolves pricing via `oms-model-catalog` (marking `cost_unpriced = true` if unknown).
     pub cost: Option<CostBreakdown>,
     /// Optional uncached prompt-input baseline cost in `micro-USD` for cache-savings accounting.
+    ///
+    /// When `None` and an explicit `cost` is supplied, defaults to the actual prompt cost
+    /// (`input_micro_usd + cache_read_micro_usd + cache_write_micro_usd`) so omitted baselines
+    /// remain neutral (`0 bps`) instead of producing spurious negative cache savings.
     pub uncached_input_cost_micro_usd: Option<u128>,
     /// Explicit marker indicating tokens were consumed on a model without a public rate card.
     pub cost_unpriced: bool,
@@ -207,9 +211,16 @@ impl TurnUsageRecord {
             let _ = cloned.resolve_catalog_pricing()?;
         }
         let breakdown = cloned.cost.unwrap_or_default();
-        let uncached_baseline = cloned
-            .uncached_input_cost_micro_usd
-            .unwrap_or(breakdown.input_micro_usd);
+        let uncached_baseline = match cloned.uncached_input_cost_micro_usd {
+            Some(explicit) => explicit,
+            None => breakdown
+                .input_micro_usd
+                .checked_add(breakdown.cache_read_micro_usd)
+                .and_then(|acc| acc.checked_add(breakdown.cache_write_micro_usd))
+                .ok_or(StatsError::NumericOverflow {
+                    context: "uncached_input_cost_micro_usd default",
+                })?,
+        };
         let normalized_aiu = policy.normalize_turn(
             cloned.aiu,
             breakdown.total_micro_usd,

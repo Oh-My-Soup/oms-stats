@@ -35,8 +35,22 @@ pub(crate) enum QueryPlan {
 
 impl QueryPlan {
     pub(crate) fn for_filter(filter: &StatsFilter) -> Result<Self, StatsError> {
+        Self::plan(filter, filter.session_id.is_some())
+    }
+
+    /// Build a query plan for tool-call queries (`hourly_tool_rollups` is not partitioned by
+    /// `session_id` or `agent_role`, so filters on either fall back to exact raw `tool_calls`
+    /// scans).
+    pub(crate) fn for_tool_filter(filter: &StatsFilter) -> Result<Self, StatsError> {
+        Self::plan(
+            filter,
+            filter.session_id.is_some() || filter.agent_role.is_some(),
+        )
+    }
+
+    fn plan(filter: &StatsFilter, force_raw: bool) -> Result<Self, StatsError> {
         filter.time_range.validate()?;
-        if filter.session_id.is_some() {
+        if force_raw {
             let (start_incl, end_incl) = match filter.time_range {
                 TimeRange::All => (None, None),
                 TimeRange::Since { start_unix_ms } => (Some(start_unix_ms), None),

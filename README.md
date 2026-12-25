@@ -27,7 +27,7 @@ Opt-in cross-session **SQLite WAL** usage rollup engine, exact checked **USD/AIU
 - **Checked Integer Math (`CS-36`)**: Exact `u128` `micro-USD`, `nano-AIU`, basis-point ratios, and checked `SQLite` integer boundary conversions fail closed on overflow.
 - **Explicit Bounds (`CS-37`)**: Hard caps on ingest batches, tokenizer input bytes, trace spans/tracks/markers/depth, dashboard HTML bytes, preview HTTP headers, and concurrent connections.
 - **Secret Redaction & XSS Defense (`CS-54`, `CS-56`, `R19`)**: Boundary-aware credential redaction scrubs API keys, auth headers, and URL userinfo from errors, stored failure diagnostics, trace spans, and HTML exports. Every dynamic string in HTML/SVG passes through strict HTML escaping under `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`.
-- **Loopback-Only Preview & Anti-Rebinding**: `DashboardPreviewServer` binds exclusively to `127.0.0.1`, emits zero CORS headers, and rejects any non-loopback or mismatched-port `Host` header with `403 Forbidden`.
+- **Loopback-Only Preview & Anti-Rebinding**: `DashboardPreviewServer` binds exclusively to `127.0.0.1`, emits zero CORS headers, rejects duplicate `Host` headers and malformed header names (`400 Bad Request`), and rejects any non-loopback or missing/mismatched-port `Host` header (`403 Forbidden`).
 
 ## Development
 
