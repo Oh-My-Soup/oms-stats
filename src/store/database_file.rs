@@ -215,7 +215,7 @@ fn finalize_trusted_parent_dir(
 /// files across the full ancestor chain, create missing private parent directories (`0o700` on
 /// Unix / owner-only ACL on Windows), enforce owner-only trust on existing non-shared parent
 /// directories, and pre-create a missing DB file as `0o600` before `SQLite` opens it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn prepare_private_sqlite_path(path: &Path) -> Result<(), StatsError> {
     let _guard = CREATE_FILE_LOCK
         .lock()
@@ -426,10 +426,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{
-        harden_sqlite_db_files, harden_sqlite_db_files_with, prepare_private_sqlite_path,
-        sqlite_sidecar_path,
-    };
+    use super::{harden_sqlite_db_files_with, sqlite_sidecar_path};
     use crate::error::StatsError;
 
     #[test]
@@ -483,6 +480,8 @@ mod tests {
             os::unix::fs::{PermissionsExt, symlink},
             process::Command,
         };
+
+        use super::{harden_sqlite_db_files, prepare_private_sqlite_path};
 
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("stats.db");
