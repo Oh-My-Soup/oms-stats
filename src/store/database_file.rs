@@ -214,9 +214,10 @@ fn finalize_trusted_parent_dir(
 /// Validate `path` and its `-wal`/`-shm`/`-journal` sidecars, refuse symlinks and non-regular
 /// files across the full ancestor chain, create missing private parent directories (`0o700` on
 /// Unix / owner-only ACL on Windows), enforce owner-only trust on existing non-shared parent
-/// directories, and pre-create a missing DB file as `0o600` before `SQLite` opens it.
+/// directories, canonicalize the verified parent directory, and pre-create a missing DB file as
+/// `0o600` before `SQLite` opens it.
 #[cfg(all(test, unix))]
-fn prepare_private_sqlite_path(path: &Path) -> Result<(), StatsError> {
+fn prepare_private_sqlite_path(path: &Path) -> Result<PathBuf, StatsError> {
     let _guard = CREATE_FILE_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -226,23 +227,28 @@ fn prepare_private_sqlite_path(path: &Path) -> Result<(), StatsError> {
 /// Prepare `path` privately and open a `SQLite` connection with `SQLITE_OPEN_NOFOLLOW` while
 /// holding [`CREATE_FILE_LOCK`] so symlink races and concurrent descriptor closures cannot occur
 /// between pre-creation and open.
-pub(crate) fn open_private_sqlite_connection(path: &Path) -> Result<Connection, StatsError> {
+///
+/// Returns the opened connection alongside the resolved path (canonicalized verified parent
+/// directory joined with the uncanonicalized leaf filename) for subsequent sidecar hardening.
+pub(crate) fn open_private_sqlite_connection(
+    path: &Path,
+) -> Result<(Connection, PathBuf), StatsError> {
     let _guard = CREATE_FILE_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    prepare_private_sqlite_path_locked(path)?;
+    let open_path = prepare_private_sqlite_path_locked(path)?;
 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    match Connection::open_with_flags(path, flags) {
-        Ok(conn) => Ok(conn),
+    match Connection::open_with_flags(&open_path, flags) {
+        Ok(conn) => Ok((conn, open_path)),
         Err(err) => {
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            if fs::symlink_metadata(&open_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
                 return Err(StatsError::security_boundary(format!(
                     "refusing to open symlinked stats database `{}`",
-                    path.display()
+                    open_path.display()
                 )));
             }
             Err(StatsError::from_sqlite(&err))
@@ -250,7 +256,16 @@ pub(crate) fn open_private_sqlite_connection(path: &Path) -> Result<Connection, 
     }
 }
 
-fn prepare_private_sqlite_path_locked(path: &Path) -> Result<(), StatsError> {
+fn prepare_private_sqlite_path_locked(path: &Path) -> Result<PathBuf, StatsError> {
+    let file_name = path.file_name().ok_or_else(|| {
+        StatsError::invalid_input(
+            "db_path",
+            format!(
+                "stats database path `{}` has no valid file name",
+                path.display()
+            ),
+        )
+    })?;
     let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
 
     let parent_existed = match parent {
@@ -267,8 +282,22 @@ fn prepare_private_sqlite_path_locked(path: &Path) -> Result<(), StatsError> {
         finalize_trusted_parent_dir(dir, parent_existed, "stats database", "db_path", true)?;
     }
 
-    create_private_sqlite_file_locked(path)?;
-    validate_sqlite_sidecars(path)
+    // Canonicalize only the verified parent directory (resolving macOS depth-1 OS symlinks such
+    // as `/var -> /private/var` and stripping Windows `\\?\` prefixes) and join the uncanonicalized
+    // leaf filename so `SQLITE_OPEN_NOFOLLOW`, file creation, and sidecar checks still reject leaf
+    // and `-wal`/`-shm`/`-journal` symlinks fail-closed.
+    let parent_dir = parent.unwrap_or_else(|| Path::new("."));
+    let canonical_parent = canonicalize(parent_dir).map_err(|err| {
+        StatsError::io(format!(
+            "failed to canonicalize stats database parent directory `{}`: {err}",
+            parent_dir.display()
+        ))
+    })?;
+    let open_path = canonical_parent.join(file_name);
+
+    create_private_sqlite_file_locked(&open_path)?;
+    validate_sqlite_sidecars(&open_path)?;
+    Ok(open_path)
 }
 
 /// Validate and harden the database file and any `SQLite` `-wal` / `-shm` / `-journal` sidecar
@@ -426,8 +455,94 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{harden_sqlite_db_files_with, sqlite_sidecar_path};
+    use super::{
+        canonicalize, harden_sqlite_db_files_with, open_private_sqlite_connection,
+        sqlite_sidecar_path,
+    };
     use crate::error::StatsError;
+
+    #[test]
+    fn open_private_sqlite_connection_canonicalizes_verified_parent_and_rejects_leaf_symlinks() {
+        let temp = TempDir::new().unwrap();
+        let nested_parent = temp.path().join("nested").join("stats-dir");
+        let db_path = nested_parent.join("stats.db");
+
+        let (conn, open_path) = open_private_sqlite_connection(&db_path).unwrap();
+        let expected_open_path = canonicalize(&nested_parent).unwrap().join("stats.db");
+        assert_eq!(open_path, expected_open_path);
+        conn.close().unwrap();
+
+        // Reopening an existing database returns the same canonicalized-parent path.
+        let (reopened_conn, reopened_path) = open_private_sqlite_connection(&db_path).unwrap();
+        assert_eq!(reopened_path, expected_open_path);
+        reopened_conn.close().unwrap();
+
+        // Paths with redundant parent traversal across verified real directories canonicalize the
+        // parent while keeping the leaf filename intact.
+        let sibling_dir = temp.path().join("nested").join("sibling");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        let dotdot_path = sibling_dir.join("..").join("stats-dir").join("stats.db");
+        let (dotdot_conn, dotdot_open_path) = open_private_sqlite_connection(&dotdot_path).unwrap();
+        assert_eq!(dotdot_open_path, expected_open_path);
+        dotdot_conn.close().unwrap();
+
+        // Paths without a valid file name fail closed before touching SQLite.
+        assert!(matches!(
+            open_private_sqlite_connection(&temp.path().join("..")),
+            Err(StatsError::InvalidInput {
+                field: "db_path",
+                ..
+            })
+        ));
+        assert!(matches!(
+            open_private_sqlite_connection(Path::new("")),
+            Err(StatsError::InvalidInput {
+                field: "db_path",
+                ..
+            })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Existing and dangling leaf symlinks fail closed inside a verified parent.
+            let outside_target = temp.path().join("outside-target.db");
+            fs::write(&outside_target, b"").unwrap();
+            let linked_leaf = nested_parent.join("linked-leaf.db");
+            symlink(&outside_target, &linked_leaf).unwrap();
+            assert!(matches!(
+                open_private_sqlite_connection(&linked_leaf),
+                Err(StatsError::SecurityBoundary(_))
+            ));
+
+            let dangling_leaf = nested_parent.join("dangling-leaf.db");
+            symlink(temp.path().join("missing-target.db"), &dangling_leaf).unwrap();
+            assert!(matches!(
+                open_private_sqlite_connection(&dangling_leaf),
+                Err(StatsError::SecurityBoundary(_))
+            ));
+
+            // Non-OS symlinked ancestor directories remain rejected before canonicalization.
+            let linked_ancestor = temp.path().join("linked-parent");
+            symlink(&nested_parent, &linked_ancestor).unwrap();
+            assert!(matches!(
+                open_private_sqlite_connection(&linked_ancestor.join("stats.db")),
+                Err(StatsError::SecurityBoundary(_))
+            ));
+
+            // Symlinked sidecars remain rejected fail-closed alongside a regular DB leaf.
+            let sidecar_target = temp.path().join("outside-wal.tmp");
+            fs::write(&sidecar_target, b"").unwrap();
+            let wal_symlink = sqlite_sidecar_path(&db_path, "-wal");
+            symlink(&sidecar_target, &wal_symlink).unwrap();
+            assert!(matches!(
+                open_private_sqlite_connection(&db_path),
+                Err(StatsError::SecurityBoundary(_))
+            ));
+            fs::remove_file(&wal_symlink).unwrap();
+        }
+    }
 
     #[test]
     fn harden_sqlite_db_files_tolerates_transient_sidecar_not_found_and_fails_on_other_errors() {

@@ -105,16 +105,16 @@ impl StatsStore {
     ) -> Result<Self, StatsError> {
         aiu_policy.validate()?;
         let path = path.as_ref();
-        let mut conn = open_private_sqlite_connection(path)?;
+        let (mut conn, open_path) = open_private_sqlite_connection(path)?;
 
         configure_pragmas(&conn, true)?;
         initialize_schema(&mut conn)?;
-        harden_sqlite_db_files(path)?;
+        harden_sqlite_db_files(&open_path)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(Some(conn))),
             aiu_policy,
-            db_path: Some(path.to_path_buf()),
+            db_path: Some(open_path),
         })
     }
 
