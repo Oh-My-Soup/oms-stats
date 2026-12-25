@@ -1,0 +1,327 @@
+//! Integration tests for single-file HTML/CSS/SVG dashboard generation, aggressive `XSS`
+//! escaping, zero external CDN requests, credential redaction, private file writes, and the
+//! loopback-only (`127.0.0.1`) ephemeral HTTP preview server with DNS-rebinding protection.
+
+use oms_contracts::{LogicalCallId, ProviderFinishReason, SessionId, TokenUsage, TurnId};
+use oms_stats::{
+    AgentRole, AiuReport, DASHBOARD_CSP, DashboardPreviewServer, DashboardRenderInput,
+    MAX_HTTP_HEADER_BYTES, ModelKey, PreviewServerConfig, ProjectKey, ProviderKey, SpanId,
+    StatsFilter, StatsRecordId, StatsStore, TimeGranularity, ToolCallRecord, ToolName,
+    TraceMarkerInput, TraceMarkerKind, TraceSpanInput, TraceSpanKind, TraceTrackInput,
+    TraceWaterfallBuilder, TrackId, TurnUsageRecord, escape_html, render_dashboard_html,
+    write_dashboard_html_file,
+};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+const SAMPLE_TS_MS: u64 = 1_781_481_600_000;
+
+async fn send_raw_http(addr: std::net::SocketAddr, raw_request: &[u8]) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw_request).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    String::from_utf8(response).unwrap()
+}
+
+#[test]
+fn dashboard_html_is_self_contained_escapes_xss_payloads_and_redacts_secrets() {
+    let store = StatsStore::open_in_memory().unwrap();
+    let xss_project = "/work/<script>alert('proj')</script>\"onmouseover='x'";
+    let xss_model = "model-\"><img src=x onerror=alert(1)>";
+    let xss_tool = "tool</title><svg onload=alert(2)>";
+
+    let turn = TurnUsageRecord {
+        record_id: StatsRecordId::new("xss-rec").unwrap(),
+        session_id: SessionId::new(1),
+        turn_id: TurnId::new(1),
+        project: ProjectKey::new(xss_project).unwrap(),
+        provider: ProviderKey::new("openai").unwrap(),
+        model: ModelKey::new(xss_model).unwrap(),
+        agent_role: AgentRole::Main,
+        timestamp_unix_ms: SAMPLE_TS_MS,
+        duration_ms: Some(420),
+        ttft_ms: Some(90),
+        usage: TokenUsage {
+            input_tokens: 12_000,
+            output_tokens: 1_500,
+            cached_input_tokens: 3_000,
+            reasoning_tokens: 200,
+        },
+        cache_write_tokens: 500,
+        cost: None,
+        uncached_input_cost_micro_usd: None,
+        cost_unpriced: false,
+        aiu: AiuReport::Reported {
+            nano_aiu: 500_000_000,
+        },
+        finish_reason: ProviderFinishReason::Stop,
+        error_summary: None,
+    };
+    store.record_turn(&turn).unwrap();
+
+    let tool_call = ToolCallRecord {
+        call_id: LogicalCallId::new(1),
+        session_id: SessionId::new(1),
+        turn_id: TurnId::new(1),
+        record_id: StatsRecordId::new("xss-rec").unwrap(),
+        project: ProjectKey::new(xss_project).unwrap(),
+        provider: ProviderKey::new("openai").unwrap(),
+        model: ModelKey::new(xss_model).unwrap(),
+        tool_name: ToolName::new(xss_tool).unwrap(),
+        timestamp_unix_ms: SAMPLE_TS_MS + 50,
+        duration_ms: 85,
+        args_bytes: 64,
+        result_bytes: 512,
+        succeeded: true,
+        error_code: None,
+    };
+    store.record_tool_call(&tool_call).unwrap();
+
+    let snapshot = store
+        .build_dashboard_snapshot(&StatsFilter::default(), TimeGranularity::Daily, 10)
+        .unwrap();
+
+    let mut trace_builder = TraceWaterfallBuilder::new(SessionId::new(1))
+        .with_title("Trace </style><script>alert('trace')</script> sk-proj-supersecret1234567890");
+    trace_builder
+        .add_track(TraceTrackInput {
+            id: TrackId::new("main").unwrap(),
+            parent_track_id: None,
+            label: "<b>Main</b>".to_owned(),
+            agent_name: None,
+            model: None,
+        })
+        .unwrap()
+        .add_span(TraceSpanInput {
+            id: SpanId::new("sp-1").unwrap(),
+            parent_id: None,
+            track_id: TrackId::new("main").unwrap(),
+            kind: TraceSpanKind::Model,
+            label: "<img src=x onerror=alert('span')>".to_owned(),
+            detail: Some("https://admin:hunter2@internal.example/api `backtick`".to_owned()),
+            start_unix_ms: SAMPLE_TS_MS,
+            end_unix_ms: SAMPLE_TS_MS + 420,
+            ttft_ms: Some(90),
+            tokens: Some(13_500),
+            cost_micro_usd: Some(25_000),
+            tool_name: None,
+            is_error: false,
+            unterminated: false,
+            child_track_id: None,
+        })
+        .unwrap()
+        .add_marker(TraceMarkerInput {
+            track_id: TrackId::new("main").unwrap(),
+            time_unix_ms: SAMPLE_TS_MS + 200,
+            kind: TraceMarkerKind::ModelChange,
+            label: "<script>alert('marker')</script>".to_owned(),
+        })
+        .unwrap();
+    let trace = trace_builder.build().unwrap();
+
+    let html = render_dashboard_html(&DashboardRenderInput {
+        title: "OMS Dashboard <script>alert('title')</script>".to_owned(),
+        snapshot,
+        traces: vec![trace],
+        generated_at_unix_ms: SAMPLE_TS_MS + 1_000,
+    })
+    .unwrap();
+
+    // Must be complete standalone HTML5 with strict CSP, embedded CSS, and inline SVGs.
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains(DASHBOARD_CSP));
+    assert!(html.contains("<style>"));
+    assert!(html.contains("<svg class=\"chart-svg\""));
+    assert!(html.contains("<svg class=\"waterfall-svg\""));
+    assert!(html.contains("class=\"span-bar kind-model critical\""));
+
+    // Zero external CDN references, zero <script>/<link>/<img> tags, and zero event-handler
+    // attributes inside any actual HTML/SVG tag.
+    let lower = html.to_ascii_lowercase();
+    assert!(!lower.contains("<script"));
+    assert!(!lower.contains("<link"));
+    assert!(!lower.contains("<img"));
+    assert!(!lower.contains("src=\"http"));
+    assert!(!lower.contains("href=\"http"));
+    assert!(!lower.contains("url(http"));
+
+    // Structural tag audit: walk every real `<...>` tag in the document and verify every tag name
+    // is in the safe static allowlist and carries zero `on*=` event handler attributes or external
+    // URLs.
+    let allowed_tags = [
+        "!doctype", "html", "head", "meta", "title", "style", "body", "main", "header", "div",
+        "h1", "h2", "h3", "p", "section", "svg", "line", "text", "rect", "circle", "table",
+        "thead", "tbody", "tr", "th", "td", "article", "span", "details", "summary", "pre",
+    ];
+    let mut rest = html.as_str();
+    while let Some((_before, after_open)) = rest.split_once('<') {
+        let (tag_body, after_close) = after_open
+            .split_once('>')
+            .expect("every HTML tag must close cleanly");
+        let tag_lower = tag_body.to_ascii_lowercase();
+        let tag_name = tag_lower
+            .trim_start_matches('/')
+            .split(|ch: char| ch.is_whitespace() || ch == '/')
+            .next()
+            .unwrap_or("");
+        assert!(
+            allowed_tags.contains(&tag_name),
+            "unexpected HTML/SVG tag `<{tag_body}>`"
+        );
+        assert!(
+            !tag_lower.contains("onerror")
+                && !tag_lower.contains("onload")
+                && !tag_lower.contains("onmouseover")
+                && !tag_lower.contains("http://")
+                && !tag_lower.contains("https://"),
+            "unsafe attribute or external URL inside tag `<{tag_body}>`"
+        );
+        rest = after_close;
+    }
+
+    // Escaped payloads must be safely represented as HTML entities.
+    assert!(html.contains("&lt;script&gt;alert(&#x27;title&#x27;)&lt;/script&gt;"));
+    assert!(html.contains("&lt;img src=x onerror=alert(&#x27;span&#x27;)&gt;"));
+    assert!(html.contains("&quot;onmouseover=&#x27;x&#x27;"));
+    assert!(html.contains("&#x60;backtick&#x60;"));
+
+    // Credentials must be redacted and never leak into the HTML document.
+    assert!(!html.contains("sk-proj-supersecret1234567890"));
+    assert!(!html.contains("hunter2"));
+    assert!(html.contains("https://[REDACTED]@internal.example/api"));
+
+    // Direct escape_html verification for all 6 metacharacters + NUL removal.
+    assert_eq!(
+        escape_html("&<>\"'`\0ok"),
+        "&amp;&lt;&gt;&quot;&#x27;&#x60;ok"
+    );
+
+    // Atomic private file write succeeds and enforces 0600 on Unix.
+    let temp = TempDir::new().unwrap();
+    let out_file = temp.path().join("exports").join("dashboard.html");
+    write_dashboard_html_file(&out_file, &html).unwrap();
+    let written = std::fs::read_to_string(&out_file).unwrap();
+    assert_eq!(written, html);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = std::fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let link_target = temp.path().join("exports").join("link.html");
+        symlink(&out_file, &link_target).unwrap();
+        assert!(write_dashboard_html_file(&link_target, &html).is_err());
+    }
+}
+
+#[tokio::test]
+async fn preview_server_binds_loopback_enforces_host_anti_rebinding_and_shuts_down_cleanly() {
+    let html = "<!DOCTYPE html><html><body><h1>OMS Preview</h1></body></html>".to_owned();
+    let config = PreviewServerConfig {
+        snapshot_json: Some(r#"{"turns":42}"#.to_owned()),
+        ..PreviewServerConfig::default()
+    };
+    let server = DashboardPreviewServer::start_with_config(html.clone(), config)
+        .await
+        .unwrap();
+
+    let addr = server.local_addr();
+    assert!(addr.ip().is_loopback());
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    assert!(addr.port() > 0);
+    assert_eq!(server.url(), format!("http://127.0.0.1:{}/", addr.port()));
+
+    // 1. Valid GET / with matching loopback Host returns 200 + strict security headers, zero CORS.
+    let ok_req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port());
+    let ok_resp = send_raw_http(addr, ok_req.as_bytes()).await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(ok_resp.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(ok_resp.contains(&format!("Content-Security-Policy: {DASHBOARD_CSP}\r\n")));
+    assert!(ok_resp.contains("X-Content-Type-Options: nosniff\r\n"));
+    assert!(ok_resp.contains("X-Frame-Options: DENY\r\n"));
+    assert!(!ok_resp.contains("Access-Control-Allow-Origin"));
+    assert!(ok_resp.ends_with(&html));
+
+    // 2. Valid GET /api/snapshot with localhost Host returns configured JSON.
+    let snap_req = format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        addr.port()
+    );
+    let snap_resp = send_raw_http(addr, snap_req.as_bytes()).await;
+    assert!(snap_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(snap_resp.contains("Content-Type: application/json; charset=utf-8\r\n"));
+    assert!(snap_resp.ends_with(r#"{"turns":42}"#));
+
+    // 3. Valid GET /health returns 200 JSON.
+    let health_req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    let health_resp = send_raw_http(addr, health_req.as_bytes()).await;
+    assert!(health_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(health_resp.ends_with(r#"{"status":"ok"}"#));
+
+    // 4. DNS-rebinding Host headers (public domain, missing Host, userinfo spoof) rejected with 403.
+    let rebind_req = b"GET / HTTP/1.1\r\nHost: attacker.evil.example\r\n\r\n";
+    let rebind_resp = send_raw_http(addr, rebind_req).await;
+    assert!(rebind_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    let missing_host_resp = send_raw_http(addr, b"GET / HTTP/1.1\r\n\r\n").await;
+    assert!(missing_host_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    let spoof_host_resp = send_raw_http(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1@evil.example\r\n\r\n",
+    )
+    .await;
+    assert!(spoof_host_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    // 4b. HEAD / returns 200 OK with Content-Length and empty body.
+    let head_req = format!("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port());
+    let head_resp = send_raw_http(addr, head_req.as_bytes()).await;
+    assert!(head_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head_resp.contains(&format!("Content-Length: {}\r\n", html.len())));
+    assert!(head_resp.ends_with("\r\n\r\n"));
+
+    // 5. Wrong-port loopback Host header is rejected with 403 Forbidden.
+    let wrong_port = if addr.port() == 65_535 {
+        1
+    } else {
+        addr.port() + 1
+    };
+    let wrong_port_req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\n\r\n");
+    let wrong_port_resp = send_raw_http(addr, wrong_port_req.as_bytes()).await;
+    assert!(wrong_port_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    // 6. Non-GET/HEAD method rejected with 405 Method Not Allowed.
+    let post_req = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port());
+    let post_resp = send_raw_http(addr, post_req.as_bytes()).await;
+    assert!(post_resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    // 7. Unknown route returns 404 Not Found.
+    let missing_req = format!(
+        "GET /does-not-exist HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    let missing_resp = send_raw_http(addr, missing_req.as_bytes()).await;
+    assert!(missing_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+    // 8. Oversized request header block returns 431.
+    let huge_header = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Pad: {}\r\n\r\n",
+        addr.port(),
+        "A".repeat(MAX_HTTP_HEADER_BYTES + 256)
+    );
+    let huge_resp = send_raw_http(addr, huge_header.as_bytes()).await;
+    assert!(huge_resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+
+    // 9. Graceful shutdown closes listener cleanly.
+    server.shutdown().await;
+    assert!(TcpStream::connect(addr).await.is_err());
+}
