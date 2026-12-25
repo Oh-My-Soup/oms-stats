@@ -325,3 +325,252 @@ async fn preview_server_binds_loopback_enforces_host_anti_rebinding_and_shuts_do
     server.shutdown().await;
     assert!(TcpStream::connect(addr).await.is_err());
 }
+
+#[test]
+fn svg_labels_redact_before_truncating_url_userinfo_and_prefixed_tokens() {
+    use oms_stats::{
+        AsciiWaterfallOptions, CriticalPath, REDACTED_MARKER, TraceSpan, TraceSummary, TraceTrack,
+        TraceWaterfall,
+    };
+
+    let store = StatsStore::open_in_memory().unwrap();
+    let url_model = "https://user:SuperSecret123@host.example/v1";
+    let token_model = "my-custom-model-sk-proj-VeryLongSecretToken1234567890";
+
+    for (rec_id, model_raw) in [("url-model", url_model), ("tok-model", token_model)] {
+        let turn = TurnUsageRecord {
+            record_id: StatsRecordId::new(rec_id).unwrap(),
+            session_id: SessionId::new(10),
+            turn_id: TurnId::new(1),
+            project: ProjectKey::new("/work/redaction").unwrap(),
+            provider: ProviderKey::new("openai").unwrap(),
+            model: ModelKey::new(model_raw).unwrap(),
+            agent_role: AgentRole::Main,
+            timestamp_unix_ms: SAMPLE_TS_MS,
+            duration_ms: Some(120),
+            ttft_ms: Some(30),
+            usage: TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_write_tokens: 0,
+            cost: None,
+            uncached_input_cost_micro_usd: None,
+            cost_unpriced: false,
+            aiu: AiuReport::NotApplicable,
+            finish_reason: ProviderFinishReason::Stop,
+            error_summary: None,
+        };
+        store.record_turn(&turn).unwrap();
+    }
+
+    let snapshot = store
+        .build_dashboard_snapshot(&StatsFilter::default(), TimeGranularity::Daily, 10)
+        .unwrap();
+
+    // Construct a TraceWaterfall directly (bypassing TraceWaterfallBuilder redaction) with
+    // credentialed URLs and prefixed tokens crossing column 27 in both track and span labels.
+    let direct_trace = TraceWaterfall {
+        session_id: SessionId::new(10),
+        title: Some("direct-trace".to_owned()),
+        project: Some(ProjectKey::new("/work/redaction").unwrap()),
+        started_at_unix_ms: SAMPLE_TS_MS,
+        ended_at_unix_ms: SAMPLE_TS_MS + 500,
+        tracks: vec![TraceTrack {
+            id: TrackId::new("main").unwrap(),
+            parent_track_id: None,
+            depth: 0,
+            label: "track https://admin:TrackSecret999@internal.example/v1".to_owned(),
+            agent_name: None,
+            model: None,
+            lane_count: 1,
+            spans: vec![
+                TraceSpan {
+                    id: SpanId::new("sp-url").unwrap(),
+                    parent_id: None,
+                    track_id: TrackId::new("main").unwrap(),
+                    kind: TraceSpanKind::Model,
+                    label: "call https://user:SpanUrlSecret777@api.example/v1".to_owned(),
+                    detail: None,
+                    start_unix_ms: SAMPLE_TS_MS,
+                    end_unix_ms: SAMPLE_TS_MS + 250,
+                    duration_ms: 250,
+                    ttft_ms: Some(40),
+                    tokens: Some(1_000),
+                    cost_micro_usd: Some(5_000),
+                    tool_name: None,
+                    is_error: false,
+                    unterminated: false,
+                    child_track_id: None,
+                    depth: 0,
+                    lane: 0,
+                    on_critical_path: true,
+                },
+                TraceSpan {
+                    id: SpanId::new("sp-tok").unwrap(),
+                    parent_id: None,
+                    track_id: TrackId::new("main").unwrap(),
+                    kind: TraceSpanKind::Tool,
+                    label: "exec prefix-sk-ant-api03-SpanTokenSecret888999000".to_owned(),
+                    detail: None,
+                    start_unix_ms: SAMPLE_TS_MS + 250,
+                    end_unix_ms: SAMPLE_TS_MS + 500,
+                    duration_ms: 250,
+                    ttft_ms: None,
+                    tokens: None,
+                    cost_micro_usd: None,
+                    tool_name: Some(ToolName::new("bash").unwrap()),
+                    is_error: false,
+                    unterminated: false,
+                    child_track_id: None,
+                    depth: 0,
+                    lane: 0,
+                    on_critical_path: true,
+                },
+            ],
+            markers: Vec::new(),
+        }],
+        critical_path: CriticalPath {
+            span_ids: vec![
+                SpanId::new("sp-url").unwrap(),
+                SpanId::new("sp-tok").unwrap(),
+            ],
+            total_active_ms: 500,
+            share_of_wall_bps: 10_000,
+        },
+        summary: TraceSummary {
+            wall_ms: 500,
+            active_ms: 500,
+            idle_ms: 0,
+            model_ms: 250,
+            tool_ms: 250,
+            subagent_ms: 0,
+            turn_count: 1,
+            model_call_count: 1,
+            tool_call_count: 1,
+            error_count: 0,
+            subagent_track_count: 0,
+            total_tokens: 1_000,
+            total_cost_micro_usd: 5_000,
+            tool_stats: Vec::new(),
+        },
+    };
+
+    let ascii = direct_trace.render_ascii(&AsciiWaterfallOptions::default());
+    for secret in [
+        "TrackSecret",
+        "SpanUrlSecret",
+        "SpanTokenSecret",
+        "admin:Track",
+        "user:SpanUrl",
+        "sk-ant-api03",
+    ] {
+        assert!(
+            !ascii.contains(secret),
+            "ASCII trace leaked secret fragment `{secret}`:\n{ascii}"
+        );
+    }
+
+    let html = render_dashboard_html(&DashboardRenderInput {
+        title: "Redaction Order Regression".to_owned(),
+        snapshot,
+        traces: vec![direct_trace],
+        generated_at_unix_ms: SAMPLE_TS_MS + 1_000,
+    })
+    .unwrap();
+
+    for secret in [
+        "SuperSecret",
+        "user:Super",
+        "VeryLongSecret",
+        "sk-proj-Very",
+        "TrackSecret",
+        "admin:Track",
+        "SpanUrlSecret",
+        "user:SpanUrl",
+        "SpanTokenSecret",
+        "sk-ant-api03",
+    ] {
+        assert!(
+            !html.contains(secret),
+            "rendered HTML/SVG leaked secret fragment `{secret}`"
+        );
+    }
+    assert!(html.contains(REDACTED_MARKER));
+}
+
+#[tokio::test]
+async fn preview_server_rejects_duplicate_host_malformed_header_names_and_portless_ephemeral_host()
+{
+    let html = "<!DOCTYPE html><html><body><h1>Hardened</h1></body></html>".to_owned();
+    let server = DashboardPreviewServer::start(html).await.unwrap();
+    let addr = server.local_addr();
+    assert_ne!(addr.port(), 80);
+
+    // Duplicate Host headers (evil first, valid second AND duplicate valid) fail closed with 400.
+    let dup_evil_first = format!(
+        "GET / HTTP/1.1\r\nHost: evil.example\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    let dup_evil_resp = send_raw_http(addr, dup_evil_first.as_bytes()).await;
+    assert!(
+        dup_evil_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected 400 for duplicate Host, got: {dup_evil_resp}"
+    );
+
+    let dup_same = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port(),
+        addr.port()
+    );
+    let dup_same_resp = send_raw_http(addr, dup_same.as_bytes()).await;
+    assert!(dup_same_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    // Whitespace before `:` or leading whitespace in header names fails closed with 400 per RFC 9112 §5.1.
+    let space_before_colon = format!("GET / HTTP/1.1\r\nHost : 127.0.0.1:{}\r\n\r\n", addr.port());
+    let space_before_resp = send_raw_http(addr, space_before_colon.as_bytes()).await;
+    assert!(space_before_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    let leading_space_name = format!("GET / HTTP/1.1\r\n Host: 127.0.0.1:{}\r\n\r\n", addr.port());
+    let leading_space_resp = send_raw_http(addr, leading_space_name.as_bytes()).await;
+    assert!(leading_space_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    let bad_other_header = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Pad : value\r\n\r\n",
+        addr.port()
+    );
+    let bad_other_resp = send_raw_http(addr, bad_other_header.as_bytes()).await;
+    assert!(bad_other_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    // Malformed header without colon and bare-LF smuggling fail closed with 400.
+    let no_colon = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nInvalidHeaderLine\r\n\r\n",
+        addr.port()
+    );
+    let no_colon_resp = send_raw_http(addr, no_colon.as_bytes()).await;
+    assert!(no_colon_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    let bare_lf = format!(
+        "GET / HTTP/1.1\r\nX-Ok: a\nHost: evil.example\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    let bare_lf_resp = send_raw_http(addr, bare_lf.as_bytes()).await;
+    assert!(bare_lf_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    // Portless loopback Host headers are rejected on non-80 ephemeral ports.
+    let portless_ip = send_raw_http(addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    assert!(portless_ip.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    let portless_localhost =
+        send_raw_http(addr, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(portless_localhost.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    // Non-canonical ports (+port / leading zero) are rejected.
+    let plus_port = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:+{}\r\n\r\n", addr.port());
+    let plus_port_resp = send_raw_http(addr, plus_port.as_bytes()).await;
+    assert!(plus_port_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    server.shutdown().await;
+}

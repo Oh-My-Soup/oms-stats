@@ -699,3 +699,493 @@ fn redacts_secrets_in_auth_headers_urls_and_api_keys_without_mangling_normal_tex
     assert!(redacted.contains(REDACTED_MARKER));
     assert!(redacted.contains("token_count=42 ok"));
 }
+
+#[test]
+fn redacts_non_bearer_auth_schemes_prefixed_env_vars_headers_cookies_and_json_tokens() {
+    use oms_stats::{REDACTED_MARKER, redact_secrets};
+
+    let samples = [
+        (
+            "Authorization: Token mysecret1234",
+            "Authorization: Token [REDACTED]",
+            "mysecret1234",
+        ),
+        (
+            "Authorization: ApiKey mysecret1234",
+            "Authorization: ApiKey [REDACTED]",
+            "mysecret1234",
+        ),
+        (
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=deadbeef1234567890abcdef",
+            "Authorization: AWS4-HMAC-SHA256 [REDACTED]",
+            "deadbeef1234567890abcdef",
+        ),
+        (
+            r#"Authorization: Digest username="Mufasa", realm="test realm", nonce="dcd98b71", response="6629fae49393""#,
+            "Authorization: Digest [REDACTED]",
+            "6629fae49393",
+        ),
+        (
+            "Authorization: CustomScheme supersecret9876",
+            "Authorization: [REDACTED]",
+            "supersecret9876",
+        ),
+        (
+            "Authorization: Bearer   spaced_secret_value",
+            "Authorization: Bearer   [REDACTED]",
+            "spaced_secret_value",
+        ),
+        (
+            "OPENAI_API_KEY=rawsecret",
+            "OPENAI_API_KEY=[REDACTED]",
+            "rawsecret",
+        ),
+        ("DB_PASSWORD=hunter2", "DB_PASSWORD=[REDACTED]", "hunter2"),
+        (
+            "Proxy-Authorization: secretval",
+            "Proxy-Authorization: [REDACTED]",
+            "secretval",
+        ),
+        (
+            "Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "Proxy-Authorization: Basic [REDACTED]",
+            "dXNlcjpwYXNz",
+        ),
+        (
+            "X-Auth-Token: headersecret99",
+            "X-Auth-Token: [REDACTED]",
+            "headersecret99",
+        ),
+        (
+            "foo-sk-ant-api03-abcdefghijklmnop",
+            "foo-[REDACTED]",
+            "abcdefghijklmnop",
+        ),
+        (
+            "env_sk-proj-1234567890abcdef",
+            "env_[REDACTED]",
+            "1234567890abcdef",
+        ),
+        (
+            r#"{"token": "json_secret_value", "token_count": 42}"#,
+            r#"{"token": "[REDACTED]", "token_count": 42}"#,
+            "json_secret_value",
+        ),
+        (
+            r#"{"Authorization": "Digest username=\"Mufasa\", response=\"6629fae4\""}"#,
+            r#"{"Authorization": "Digest [REDACTED]"}"#,
+            "6629fae4",
+        ),
+        (
+            "Cookie: a=1; session_id=cookie_secret_999; theme=dark",
+            "Cookie: [REDACTED]",
+            "cookie_secret_999",
+        ),
+        (
+            "Set-Cookie: sid=setcookie_secret_888; Path=/; HttpOnly",
+            "Set-Cookie: [REDACTED]",
+            "setcookie_secret_888",
+        ),
+    ];
+
+    for (raw, expected, secret) in samples {
+        let redacted = redact_secrets(raw);
+        assert_eq!(redacted, expected, "unexpected redaction for `{raw}`");
+        assert!(
+            !redacted.contains(secret),
+            "secret `{secret}` leaked in `{redacted}`"
+        );
+        assert!(redacted.contains(REDACTED_MARKER));
+        // Redaction must be idempotent.
+        assert_eq!(
+            redact_secrets(&redacted),
+            redacted,
+            "redaction was not idempotent for `{raw}`"
+        );
+    }
+
+    // Ordinary prose and identifiers must remain uncorrupted.
+    let benign =
+        "non-basic authentication task-1234567890abcdef token_count=42 input_tokens: 10000 sk-test";
+    assert_eq!(redact_secrets(benign), benign);
+}
+
+#[test]
+fn tool_queries_and_dashboard_snapshot_honor_agent_role_filter() {
+    let store = StatsStore::open_in_memory().unwrap();
+
+    let mut main_turn = sample_turn(
+        50,
+        "turn-main",
+        "/work/roles",
+        "openai",
+        "gpt-4o",
+        MONDAY_2026_06_15_MS + 10 * 60_000,
+        TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 200,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+        },
+    );
+    main_turn.agent_role = AgentRole::Main;
+
+    let mut sub_turn = sample_turn(
+        50,
+        "turn-sub",
+        "/work/roles",
+        "openai",
+        "gpt-4o",
+        MONDAY_2026_06_15_MS + HOUR_MS + 10 * 60_000,
+        TokenUsage {
+            input_tokens: 1_500,
+            output_tokens: 150,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+        },
+    );
+    sub_turn.agent_role = AgentRole::Subagent;
+
+    let mut advisor_turn = sample_turn(
+        51,
+        "turn-adv",
+        "/work/roles",
+        "openai",
+        "gpt-4o",
+        MONDAY_2026_06_15_MS + 2 * HOUR_MS + 10 * 60_000,
+        TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+        },
+    );
+    advisor_turn.agent_role = AgentRole::Advisor;
+
+    store
+        .record_turns(&[main_turn, sub_turn, advisor_turn])
+        .unwrap();
+
+    let calls = [
+        ToolCallRecord {
+            call_id: LogicalCallId::new(1),
+            session_id: SessionId::new(50),
+            turn_id: TurnId::new(1),
+            record_id: StatsRecordId::new("turn-main").unwrap(),
+            project: ProjectKey::new("/work/roles").unwrap(),
+            provider: ProviderKey::new("openai").unwrap(),
+            model: ModelKey::new("gpt-4o").unwrap(),
+            tool_name: ToolName::new("bash").unwrap(),
+            timestamp_unix_ms: MONDAY_2026_06_15_MS + 10 * 60_000 + 50,
+            duration_ms: 200,
+            args_bytes: 50,
+            result_bytes: 500,
+            succeeded: true,
+            error_code: None,
+        },
+        ToolCallRecord {
+            call_id: LogicalCallId::new(2),
+            session_id: SessionId::new(50),
+            turn_id: TurnId::new(1),
+            record_id: StatsRecordId::new("turn-main").unwrap(),
+            project: ProjectKey::new("/work/roles").unwrap(),
+            provider: ProviderKey::new("openai").unwrap(),
+            model: ModelKey::new("gpt-4o").unwrap(),
+            tool_name: ToolName::new("read").unwrap(),
+            timestamp_unix_ms: MONDAY_2026_06_15_MS + 10 * 60_000 + 100,
+            duration_ms: 30,
+            args_bytes: 20,
+            result_bytes: 400,
+            succeeded: true,
+            error_code: None,
+        },
+        ToolCallRecord {
+            call_id: LogicalCallId::new(3),
+            session_id: SessionId::new(50),
+            turn_id: TurnId::new(2),
+            record_id: StatsRecordId::new("turn-sub").unwrap(),
+            project: ProjectKey::new("/work/roles").unwrap(),
+            provider: ProviderKey::new("openai").unwrap(),
+            model: ModelKey::new("gpt-4o").unwrap(),
+            tool_name: ToolName::new("grep").unwrap(),
+            timestamp_unix_ms: MONDAY_2026_06_15_MS + HOUR_MS + 10 * 60_000 + 50,
+            duration_ms: 80,
+            args_bytes: 40,
+            result_bytes: 600,
+            succeeded: true,
+            error_code: None,
+        },
+        ToolCallRecord {
+            call_id: LogicalCallId::new(4),
+            session_id: SessionId::new(50),
+            turn_id: TurnId::new(2),
+            record_id: StatsRecordId::new("turn-sub").unwrap(),
+            project: ProjectKey::new("/work/roles").unwrap(),
+            provider: ProviderKey::new("openai").unwrap(),
+            model: ModelKey::new("gpt-4o").unwrap(),
+            tool_name: ToolName::new("read").unwrap(),
+            timestamp_unix_ms: MONDAY_2026_06_15_MS + HOUR_MS + 10 * 60_000 + 100,
+            duration_ms: 45,
+            args_bytes: 25,
+            result_bytes: 300,
+            succeeded: false,
+            error_code: Some("not_found".to_owned()),
+        },
+        ToolCallRecord {
+            call_id: LogicalCallId::new(1),
+            session_id: SessionId::new(51),
+            turn_id: TurnId::new(1),
+            record_id: StatsRecordId::new("turn-adv").unwrap(),
+            project: ProjectKey::new("/work/roles").unwrap(),
+            provider: ProviderKey::new("openai").unwrap(),
+            model: ModelKey::new("gpt-4o").unwrap(),
+            tool_name: ToolName::new("inspect").unwrap(),
+            timestamp_unix_ms: MONDAY_2026_06_15_MS + 2 * HOUR_MS + 10 * 60_000 + 50,
+            duration_ms: 60,
+            args_bytes: 30,
+            result_bytes: 200,
+            succeeded: true,
+            error_code: None,
+        },
+    ];
+    store.record_tool_calls(&calls).unwrap();
+    store.refresh_rollups().unwrap();
+
+    // Unfiltered returns all 4 distinct tools (read has 2 calls across main + subagent).
+    let all_tools = store.query_by_tool(&StatsFilter::default()).unwrap();
+    assert_eq!(all_tools.len(), 4);
+    assert_eq!(
+        all_tools
+            .iter()
+            .find(|row| row.tool_name.as_str() == "read")
+            .unwrap()
+            .call_count,
+        2
+    );
+
+    // Filtering by Subagent returns ONLY grep (1) and subagent's read (1, error_count 1).
+    let sub_filter = StatsFilter {
+        agent_role: Some(AgentRole::Subagent),
+        ..StatsFilter::default()
+    };
+    let sub_tools = store.query_by_tool(&sub_filter).unwrap();
+    let sub_names: Vec<&str> = sub_tools.iter().map(|row| row.tool_name.as_str()).collect();
+    assert_eq!(sub_names, vec!["grep", "read"]);
+    assert_eq!(sub_tools[0].call_count, 1);
+    assert_eq!(sub_tools[1].call_count, 1);
+    assert_eq!(sub_tools[1].error_count, 1);
+
+    // DashboardSnapshot.by_tool honors the same agent_role filter.
+    let sub_snapshot = store
+        .build_dashboard_snapshot(&sub_filter, TimeGranularity::Daily, 10)
+        .unwrap();
+    assert_eq!(sub_snapshot.by_tool, sub_tools);
+    assert_eq!(sub_snapshot.overall.turn_count, 1);
+
+    // Filtering by Main returns ONLY bash (1) and main's read (1, error_count 0).
+    let main_tools = store
+        .query_by_tool(&StatsFilter {
+            agent_role: Some(AgentRole::Main),
+            ..StatsFilter::default()
+        })
+        .unwrap();
+    let main_names: Vec<&str> = main_tools
+        .iter()
+        .map(|row| row.tool_name.as_str())
+        .collect();
+    assert_eq!(main_names, vec!["bash", "read"]);
+    assert_eq!(main_tools[1].error_count, 0);
+
+    // Filtering by SideChannel returns empty.
+    let side_tools = store
+        .query_by_tool(&StatsFilter {
+            agent_role: Some(AgentRole::SideChannel),
+            ..StatsFilter::default()
+        })
+        .unwrap();
+    assert_eq!(side_tools.len(), 0);
+}
+
+#[test]
+fn explicit_cost_with_cache_charges_and_no_uncached_baseline_avoids_spurious_negative_savings() {
+    use oms_model_catalog::CostBreakdown;
+
+    let store = StatsStore::open_in_memory().unwrap();
+    let mut turn_implicit = sample_turn(
+        60,
+        "explicit-cost-no-baseline",
+        "/work/billing",
+        "anthropic",
+        "custom-enterprise",
+        MONDAY_2026_06_15_MS,
+        TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 2_000,
+            cached_input_tokens: 80_000,
+            reasoning_tokens: 0,
+        },
+    );
+    turn_implicit.cache_write_tokens = 10_000;
+    turn_implicit.cost = Some(CostBreakdown {
+        input_micro_usd: 100,
+        output_micro_usd: 200,
+        cache_read_micro_usd: 50,
+        cache_write_micro_usd: 25,
+        total_micro_usd: 375,
+        long_context_applied: false,
+    });
+    turn_implicit.uncached_input_cost_micro_usd = None;
+
+    store.record_turn(&turn_implicit).unwrap();
+
+    let overall = store.query_overall(&StatsFilter::default()).unwrap();
+    assert_eq!(overall.cost.total_micro_usd, 375);
+    assert_eq!(overall.uncached_input_cost_micro_usd, 175);
+    assert_eq!(overall.cache_savings_bps, 0);
+
+    // When an explicit uncached baseline IS provided, exact cache savings are computed.
+    let mut turn_explicit = sample_turn(
+        61,
+        "explicit-cost-with-baseline",
+        "/work/billing",
+        "anthropic",
+        "custom-enterprise",
+        MONDAY_2026_06_15_MS + 1_000,
+        TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 2_000,
+            cached_input_tokens: 80_000,
+            reasoning_tokens: 0,
+        },
+    );
+    turn_explicit.cost = Some(CostBreakdown {
+        input_micro_usd: 100,
+        output_micro_usd: 200,
+        cache_read_micro_usd: 50,
+        cache_write_micro_usd: 25,
+        total_micro_usd: 375,
+        long_context_applied: false,
+    });
+    turn_explicit.uncached_input_cost_micro_usd = Some(500);
+    store.record_turn(&turn_explicit).unwrap();
+
+    let explicit_only = store
+        .query_overall(&StatsFilter {
+            session_id: Some(SessionId::new(61)),
+            ..StatsFilter::default()
+        })
+        .unwrap();
+    assert_eq!(explicit_only.cache_savings_bps, 6_500);
+}
+
+#[test]
+fn concurrent_writers_and_hybrid_range_readers_observe_consistent_snapshots() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("concurrent-stats").join("stats.db");
+    let store = StatsStore::open(&db_path).unwrap();
+
+    let make_triplet = |batch_idx: u64| -> [TurnUsageRecord; 3] {
+        let usage = TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        [
+            sample_turn(
+                100,
+                &format!("left-{batch_idx}"),
+                "/work/conc",
+                "ollama",
+                "local-free",
+                MONDAY_2026_06_15_MS + 45 * 60_000,
+                usage,
+            ),
+            sample_turn(
+                100,
+                &format!("mid-{batch_idx}"),
+                "/work/conc",
+                "ollama",
+                "local-free",
+                MONDAY_2026_06_15_MS + HOUR_MS + 20 * 60_000,
+                usage,
+            ),
+            sample_turn(
+                100,
+                &format!("right-{batch_idx}"),
+                "/work/conc",
+                "ollama",
+                "local-free",
+                MONDAY_2026_06_15_MS + 2 * HOUR_MS + 15 * 60_000,
+                usage,
+            ),
+        ]
+    };
+
+    // Seed batch 0 and materialize initial rollups.
+    store.record_turns(&make_triplet(0)).unwrap();
+    store.refresh_rollups().unwrap();
+
+    // Hybrid query spans left raw boundary (H0+30m..H1), interior rollup (H1..H2), and right raw
+    // boundary (H2..H2+30m).
+    let hybrid_filter = StatsFilter {
+        time_range: TimeRange::Between {
+            start_unix_ms: MONDAY_2026_06_15_MS + 30 * 60_000,
+            end_unix_ms: MONDAY_2026_06_15_MS + 2 * HOUR_MS + 30 * 60_000,
+        },
+        ..StatsFilter::default()
+    };
+
+    let done = Arc::new(AtomicBool::new(false));
+    let writer_store = store.clone();
+    let writer_done = Arc::clone(&done);
+    let writer = thread::spawn(move || {
+        for batch_idx in 1_u64..=40 {
+            writer_store.record_turns(&make_triplet(batch_idx)).unwrap();
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut reads = 0_u64;
+    while !done.load(Ordering::Acquire) || reads < 10 {
+        let overall = store.query_overall(&hybrid_filter).unwrap();
+        assert_eq!(
+            overall.turn_count % 3,
+            0,
+            "hybrid overall query observed torn snapshot: {overall:?}"
+        );
+        assert_eq!(overall.input_tokens, u128::from(overall.turn_count) * 1_000);
+
+        let snap = store
+            .build_dashboard_snapshot(&hybrid_filter, TimeGranularity::Hourly, 5)
+            .unwrap();
+        assert_eq!(snap.overall.turn_count % 3, 0);
+        assert_eq!(snap.time_series.len(), 3);
+        let expected_per_hour = snap.overall.turn_count / 3;
+        for bucket in &snap.time_series {
+            assert_eq!(
+                bucket.usage.turn_count, expected_per_hour,
+                "hybrid time series observed inconsistent bucket counts: {:?}",
+                snap.time_series
+            );
+        }
+        reads += 1;
+    }
+
+    writer.join().unwrap();
+
+    let final_overall = store.query_overall(&hybrid_filter).unwrap();
+    assert_eq!(final_overall.turn_count, 41 * 3);
+    assert_eq!(final_overall.input_tokens, 41 * 3 * 1_000);
+
+    // Release SQLite handles cleanly before TempDir drops (Windows safety).
+    store.close().unwrap();
+}

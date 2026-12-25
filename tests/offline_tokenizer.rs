@@ -278,3 +278,88 @@ fn estimates_exact_usd_cost_using_oms_model_catalog_pricing() {
         Err(StatsError::Catalog(_))
     ));
 }
+
+#[test]
+fn analyze_file_path_rejects_non_regular_files_fifos_and_device_nodes() {
+    use std::path::Path;
+
+    let tok = OfflineTokenizer::with_max_input_bytes(128).unwrap();
+    let temp = TempDir::new().unwrap();
+
+    // Regular file succeeds through analyze_file_path, and oversized file fails via descriptor len.
+    let regular = temp.path().join("sample.txt");
+    std::fs::write(&regular, "hello regular file\n").unwrap();
+    let report = tok.analyze_file_path(&regular).unwrap();
+    assert_eq!(report.lines, 1);
+    assert_eq!(report.bytes, 19);
+
+    let oversized = temp.path().join("oversized.txt");
+    std::fs::write(&oversized, "a".repeat(256)).unwrap();
+    assert!(matches!(
+        tok.analyze_file_path(&oversized),
+        Err(StatsError::LimitExceeded {
+            resource: "tokenizer_input_bytes",
+            observed: 256,
+            max: 128,
+        })
+    ));
+
+    // Path without a file name fails closed as invalid input.
+    assert!(matches!(
+        tok.analyze_file_path(Path::new(".")),
+        Err(StatsError::InvalidInput { field: "path", .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::{os::unix::fs::symlink, process::Command};
+
+        // Device node (/dev/zero) must be rejected immediately as a non-regular file (not
+        // streamed up to max_input_bytes).
+        assert!(matches!(
+            tok.analyze_file_path(Path::new("/dev/zero")),
+            Err(StatsError::InvalidInput { field: "path", .. })
+        ));
+
+        // Named pipe (FIFO) must be rejected immediately without blocking for a writer.
+        let fifo = temp.path().join("named.fifo");
+        let mkfifo_status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(mkfifo_status.success(), "mkfifo failed");
+        assert!(matches!(
+            tok.analyze_file_path(&fifo),
+            Err(StatsError::InvalidInput { field: "path", .. })
+        ));
+
+        let confined = ConfinedRoot::open(temp.path()).unwrap();
+        assert!(matches!(
+            tok.analyze_confined_file(
+                &confined,
+                &RelativeResourcePath::parse("named.fifo").unwrap()
+            ),
+            Err(StatsError::InvalidInput { field: "path", .. })
+        ));
+
+        // Symlinked parent directory fails closed with SecurityBoundary.
+        let real_dir = temp.path().join("real-sub");
+        std::fs::create_dir(&real_dir).unwrap();
+        let nested_file = real_dir.join("inside.txt");
+        std::fs::write(&nested_file, "ok").unwrap();
+        let linked_dir = temp.path().join("linked-sub");
+        symlink(&real_dir, &linked_dir).unwrap();
+        assert!(matches!(
+            tok.analyze_file_path(&linked_dir.join("inside.txt")),
+            Err(StatsError::SecurityBoundary(_))
+        ));
+
+        // Confined symlink also maps to SecurityBoundary.
+        let link = temp.path().join("sym.txt");
+        symlink(&regular, &link).unwrap();
+        assert!(matches!(
+            tok.analyze_confined_file(&confined, &RelativeResourcePath::parse("sym.txt").unwrap()),
+            Err(StatsError::SecurityBoundary(_))
+        ));
+    }
+}
