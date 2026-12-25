@@ -4,11 +4,12 @@
 use std::{
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 
 use oms_platform_user::{canonicalize, home_dir, private};
+use rusqlite::{Connection, OpenFlags};
 
 use crate::error::StatsError;
 
@@ -27,65 +28,246 @@ const SHARED_DIRS: [&str; 6] = [
 /// main database file.
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
-/// Process-wide guard held while atomically creating a private database file so closing the
-/// temporary descriptor cannot interfere with POSIX locks held by another thread's `SQLite` handle.
+/// Process-wide guard held while atomically creating and opening a private database file so
+/// closing the temporary descriptor cannot interfere with POSIX locks held by another thread's
+/// `SQLite` handle.
 static CREATE_FILE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Validate `path` and its `-wal`/`-shm`/`-journal` sidecars, refuse symlinks and non-regular
-/// files, create missing private parent directories (`0o700` on Unix / owner-only ACL on Windows),
-/// and pre-create a missing DB file as `0o600` before `SQLite` opens it.
-pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), StatsError> {
-    let mut parent_existed = true;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            parent_existed = match fs::symlink_metadata(parent) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(StatsError::security_boundary(format!(
-                            "refusing stats database inside symlinked directory `{}`",
-                            parent.display()
+/// System-managed depth-1 symlinks on macOS (`/tmp -> private/tmp`, `/var -> private/var`,
+/// `/etc -> private/etc`) that must be traversed when resolving standard system temp/data paths.
+#[cfg(target_os = "macos")]
+const MACOS_ROOT_SYSTEM_SYMLINKS: [&str; 3] = ["/tmp", "/var", "/etc"];
+
+fn is_allowed_macos_system_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        path.to_str()
+            .is_some_and(|raw| MACOS_ROOT_SYSTEM_SYMLINKS.contains(&raw))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Inspect every existing component of `dir`, refusing symlinks (except macOS depth-1 system
+/// root symlinks) and non-directory ancestors. Returns `Ok(true)` if `dir` itself already exists,
+/// or `Ok(false)` if `dir` (or a suffix of it) does not yet exist.
+fn inspect_parent_ancestors(
+    dir: &Path,
+    role: &str,
+    field: &'static str,
+) -> Result<bool, StatsError> {
+    let mut acc = PathBuf::new();
+    for component in dir.components() {
+        match component {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                acc.push(component);
+            }
+            Component::Normal(segment) => {
+                acc.push(segment);
+                match fs::symlink_metadata(&acc) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            if !is_allowed_macos_system_symlink(&acc) {
+                                return Err(StatsError::security_boundary(format!(
+                                    "refusing {role} inside symlinked directory `{}`",
+                                    acc.display()
+                                )));
+                            }
+                        } else if !meta.file_type().is_dir() {
+                            return Err(StatsError::invalid_input(
+                                field,
+                                format!("ancestor `{}` is not a directory", acc.display()),
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(err) => {
+                        return Err(StatsError::io(format!(
+                            "failed to stat {role} directory `{}`: {err}",
+                            acc.display()
                         )));
                     }
-                    if !meta.file_type().is_dir() {
-                        return Err(StatsError::invalid_input(
-                            "db_path",
-                            format!("parent `{}` is not a directory", parent.display()),
-                        ));
-                    }
-                    true
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => false,
-                Err(err) => {
-                    return Err(StatsError::io(format!(
-                        "failed to stat stats parent directory `{}`: {err}",
-                        parent.display()
-                    )));
-                }
-            };
+            }
         }
     }
+    Ok(true)
+}
+
+/// Create any missing components of `dir` one component at a time as trusted private directories,
+/// refusing symlinked or non-directory ancestors along the entire path.
+fn create_trusted_dir_components(
+    dir: &Path,
+    role: &str,
+    field: &'static str,
+) -> Result<(), StatsError> {
+    let mut acc = PathBuf::new();
+    for component in dir.components() {
+        match component {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                acc.push(component);
+            }
+            Component::Normal(segment) => {
+                acc.push(segment);
+                match fs::symlink_metadata(&acc) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            if !is_allowed_macos_system_symlink(&acc) {
+                                return Err(StatsError::security_boundary(format!(
+                                    "refusing {role} inside symlinked directory `{}`",
+                                    acc.display()
+                                )));
+                            }
+                        } else if !meta.file_type().is_dir() {
+                            return Err(StatsError::invalid_input(
+                                field,
+                                format!("ancestor `{}` is not a directory", acc.display()),
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        private::create_trusted_dir(&acc).map_err(|create_err| {
+                            if create_err.kind() == ErrorKind::InvalidInput
+                                && (fs::symlink_metadata(&acc)
+                                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                                    || create_err.to_string().contains("is a symlink"))
+                            {
+                                StatsError::security_boundary(format!(
+                                    "refusing {role} inside symlinked directory `{}`: {create_err}",
+                                    acc.display()
+                                ))
+                            } else if create_err.kind() == ErrorKind::PermissionDenied {
+                                StatsError::security_boundary(format!(
+                                    "refusing {role} inside untrusted directory `{}`: {create_err}",
+                                    acc.display()
+                                ))
+                            } else {
+                                StatsError::io(format!(
+                                    "failed to create private {role} directory `{}`: {create_err}",
+                                    acc.display()
+                                ))
+                            }
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(StatsError::io(format!(
+                            "failed to stat {role} directory `{}`: {err}",
+                            acc.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate all ancestors of `parent`, create any missing components privately, and enforce
+/// owner-only directory trust on existing non-shared directories.
+///
+/// When `restrict_leaf` is `true`, an existing non-shared leaf parent on Unix is also tightened
+/// to `0o700`.
+pub(crate) fn prepare_trusted_parent_dir(
+    parent: &Path,
+    role: &str,
+    field: &'static str,
+    restrict_leaf: bool,
+) -> Result<(), StatsError> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let parent_existed = inspect_parent_ancestors(parent, role, field)?;
+    finalize_trusted_parent_dir(parent, parent_existed, role, field, restrict_leaf)
+}
+
+fn finalize_trusted_parent_dir(
+    parent: &Path,
+    parent_existed: bool,
+    role: &str,
+    field: &'static str,
+    restrict_leaf: bool,
+) -> Result<(), StatsError> {
+    if !parent_existed {
+        create_trusted_dir_components(parent, role, field)?;
+    } else if !is_shared_dir(parent) {
+        enforce_trusted_existing_dir(parent, role, restrict_leaf)?;
+    }
+    let still_exists = inspect_parent_ancestors(parent, role, field)?;
+    if !still_exists {
+        return Err(StatsError::io(format!(
+            "{role} parent directory `{}` vanished during preparation",
+            parent.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `path` and its `-wal`/`-shm`/`-journal` sidecars, refuse symlinks and non-regular
+/// files across the full ancestor chain, create missing private parent directories (`0o700` on
+/// Unix / owner-only ACL on Windows), enforce owner-only trust on existing non-shared parent
+/// directories, and pre-create a missing DB file as `0o600` before `SQLite` opens it.
+#[cfg(test)]
+fn prepare_private_sqlite_path(path: &Path) -> Result<(), StatsError> {
+    let _guard = CREATE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    prepare_private_sqlite_path_locked(path)
+}
+
+/// Prepare `path` privately and open a `SQLite` connection with `SQLITE_OPEN_NOFOLLOW` while
+/// holding [`CREATE_FILE_LOCK`] so symlink races and concurrent descriptor closures cannot occur
+/// between pre-creation and open.
+pub(crate) fn open_private_sqlite_connection(path: &Path) -> Result<Connection, StatsError> {
+    let _guard = CREATE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    prepare_private_sqlite_path_locked(path)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    match Connection::open_with_flags(path, flags) {
+        Ok(conn) => Ok(conn),
+        Err(err) => {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(StatsError::security_boundary(format!(
+                    "refusing to open symlinked stats database `{}`",
+                    path.display()
+                )));
+            }
+            Err(StatsError::from_sqlite(&err))
+        }
+    }
+}
+
+fn prepare_private_sqlite_path_locked(path: &Path) -> Result<(), StatsError> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+
+    let parent_existed = match parent {
+        Some(dir) => inspect_parent_ancestors(dir, "stats database", "db_path")?,
+        None => true,
+    };
 
     if parent_existed {
         let _ = validate_optional_regular_file(path, "stats database")?;
         validate_sqlite_sidecars(path)?;
     }
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if !parent_existed {
-                private::create_dir_all(parent).map_err(|create_err| {
-                    StatsError::io(format!(
-                        "failed to create private stats directory `{}`: {create_err}",
-                        parent.display()
-                    ))
-                })?;
-            } else if !is_shared_dir(parent) {
-                restrict_owned_dir(parent)?;
-            }
-        }
+    if let Some(dir) = parent {
+        finalize_trusted_parent_dir(dir, parent_existed, "stats database", "db_path", true)?;
     }
 
-    create_private_sqlite_file(path)?;
+    create_private_sqlite_file_locked(path)?;
     validate_sqlite_sidecars(path)
 }
 
@@ -199,23 +381,29 @@ fn is_shared_dir(dir: &Path) -> bool {
         || home_dir().is_some_and(|home| home == resolved)
 }
 
-fn restrict_owned_dir(dir: &Path) -> Result<(), StatsError> {
-    // On Windows, changing ACLs on an existing directory can propagate to unrelated files inside.
-    if cfg!(windows) || !private::is_owned_by_user(dir).unwrap_or(false) {
-        return Ok(());
-    }
-    private::restrict_existing(dir).map_err(|err| {
-        StatsError::io(format!(
-            "failed to restrict stats parent directory `{}`: {err}",
+fn enforce_trusted_existing_dir(
+    dir: &Path,
+    role: &str,
+    restrict_leaf: bool,
+) -> Result<(), StatsError> {
+    if let Err(err) = private::check_owner_only(dir) {
+        return Err(StatsError::security_boundary(format!(
+            "refusing {role} inside untrusted directory `{}`: {err}",
             dir.display()
-        ))
-    })
+        )));
+    }
+    if restrict_leaf {
+        #[cfg(unix)]
+        {
+            private::restrict_existing(dir).map_err(|err| {
+                map_restrict_error(dir, &format!("{role} parent directory"), &err)
+            })?;
+        }
+    }
+    Ok(())
 }
 
-fn create_private_sqlite_file(path: &Path) -> Result<(), StatsError> {
-    let _guard = CREATE_FILE_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+fn create_private_sqlite_file_locked(path: &Path) -> Result<(), StatsError> {
     match private::create_new_file(path) {
         Ok(file) => {
             drop(file);

@@ -21,7 +21,10 @@ use crate::{
         render_model_share_svg, render_time_series_svg, write_trace_waterfall_svg_bounded,
     },
     error::StatsError,
-    store::{DashboardSnapshot, calendar::format_utc_timestamp},
+    store::{
+        DashboardSnapshot, calendar::format_utc_timestamp,
+        database_file::prepare_trusted_parent_dir,
+    },
     trace::{AsciiWaterfallOptions, TraceWaterfall, write_waterfall_ascii_escaped_bounded},
 };
 
@@ -248,7 +251,8 @@ fn render_dashboard_html_with_limit(
 }
 
 /// Atomically write a rendered dashboard HTML file with private owner-only permissions (`0o600` on
-/// Unix / owner-only ACL on Windows), refusing symlinked targets or parent directories.
+/// Unix / owner-only ACL on Windows), refusing symlinked targets, symlinked ancestor directories,
+/// or untrusted non-shared parent directories.
 pub fn write_dashboard_html_file(path: &Path, html: &str) -> Result<(), StatsError> {
     if html.len() > MAX_DASHBOARD_HTML_BYTES {
         return Err(StatsError::LimitExceeded {
@@ -257,36 +261,29 @@ pub fn write_dashboard_html_file(path: &Path, html: &str) -> Result<(), StatsErr
             max: u64::try_from(MAX_DASHBOARD_HTML_BYTES).unwrap_or(u64::MAX),
         });
     }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(StatsError::security_boundary(format!(
-                "refusing to write dashboard to symlink `{}`",
-                path.display()
-            )));
-        }
-    }
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            match fs::symlink_metadata(parent) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(StatsError::security_boundary(format!(
-                            "refusing to write dashboard inside symlinked directory `{}`",
-                            parent.display()
-                        )));
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    private::create_dir_all(parent).map_err(|create_err| {
-                        StatsError::io(format!(
-                            "failed to create dashboard directory `{}`: {create_err}",
-                            parent.display()
-                        ))
-                    })?;
-                }
-                Err(err) => return Err(StatsError::from_io(&err)),
+        prepare_trusted_parent_dir(parent, "dashboard export", "path", false)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StatsError::security_boundary(format!(
+                    "refusing to write dashboard to symlink `{}`",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(StatsError::invalid_input(
+                    "path",
+                    format!(
+                        "`{}` is not a regular file for dashboard export",
+                        path.display()
+                    ),
+                ));
             }
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(StatsError::from_io(&err)),
     }
     private::replace_file(path, html.as_bytes()).map_err(|err| StatsError::from_io(&err))
 }

@@ -647,3 +647,65 @@ fn dashboard_renderer_aborts_incrementally_when_large_traces_exceed_html_byte_ca
         other => panic!("expected LimitExceeded, got {other:?}"),
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn write_dashboard_html_file_refuses_symlinked_ancestors_and_world_writable_parents() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use oms_stats::StatsError;
+
+    let html = "<!DOCTYPE html><html><body>ok</body></html>";
+    let temp = TempDir::new().unwrap();
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let existing_sub = outside.join("existing-sub");
+    std::fs::create_dir(&existing_sub).unwrap();
+
+    let linked_ancestor = temp.path().join("linked-ancestor");
+    symlink(&outside, &linked_ancestor).unwrap();
+
+    // Missing child directory under a symlinked ancestor must fail closed without creating dirs.
+    assert!(matches!(
+        write_dashboard_html_file(&linked_ancestor.join("new-sub").join("dash.html"), html),
+        Err(StatsError::SecurityBoundary(_))
+    ));
+    assert!(!outside.join("new-sub").exists());
+
+    // Existing child directory under a symlinked ancestor must also fail closed.
+    assert!(matches!(
+        write_dashboard_html_file(
+            &linked_ancestor.join("existing-sub").join("dash.html"),
+            html
+        ),
+        Err(StatsError::SecurityBoundary(_))
+    ));
+    assert!(!existing_sub.join("dash.html").exists());
+
+    // World-writable non-shared parent directory fails closed.
+    let world_writable = temp.path().join("world-writable");
+    std::fs::create_dir(&world_writable).unwrap();
+    std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        write_dashboard_html_file(&world_writable.join("dash.html"), html),
+        Err(StatsError::SecurityBoundary(_))
+    ));
+    assert!(!world_writable.join("dash.html").exists());
+
+    // Positive control: nested missing directories under a trusted parent succeed privately.
+    let ok_path = temp
+        .path()
+        .join("export-a")
+        .join("export-b")
+        .join("dash.html");
+    write_dashboard_html_file(&ok_path, html).unwrap();
+    assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), html);
+    assert_eq!(
+        std::fs::symlink_metadata(&ok_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}

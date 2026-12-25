@@ -6,7 +6,7 @@
 //! aggregates across models, providers, projects, tools, sessions, and time series.
 
 pub(crate) mod calendar;
-mod database_file;
+pub(crate) mod database_file;
 mod plan;
 mod queries;
 mod refresh;
@@ -22,7 +22,7 @@ use std::{
 
 use oms_contracts::{ProviderFinishReason, SessionId};
 use oms_platform_user::data_home;
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 pub use tool_session_queries::format_stats_summary_text;
 pub use types::{
     AgentRole, BASIS_POINTS_DENOM, DashboardSnapshot, MAX_ERROR_SUMMARY_BYTES as MAX_ERROR_BYTES,
@@ -36,7 +36,7 @@ use crate::{
     error::StatsError,
     redact::redact_and_cap,
     store::{
-        database_file::{harden_sqlite_db_files, prepare_private_sqlite_path},
+        database_file::{harden_sqlite_db_files, open_private_sqlite_connection},
         plan::MAX_SESSION_LIST_LIMIT,
         queries::{
             query_by_model_conn, query_by_project_conn, query_by_provider_conn, query_overall_conn,
@@ -105,15 +105,7 @@ impl StatsStore {
     ) -> Result<Self, StatsError> {
         aiu_policy.validate()?;
         let path = path.as_ref();
-        prepare_private_sqlite_path(path)?;
-
-        let mut conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|err| StatsError::from_sqlite(&err))?;
+        let mut conn = open_private_sqlite_connection(path)?;
 
         configure_pragmas(&conn, true)?;
         initialize_schema(&mut conn)?;

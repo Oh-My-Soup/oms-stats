@@ -71,7 +71,9 @@ impl QueryPlan {
                 bucket_max_excl: None,
             }),
             TimeRange::Since { start_unix_ms } => {
-                let Some(aligned) = ceil_hour_ms(start_unix_ms) else {
+                let Some(aligned) = ceil_hour_ms(start_unix_ms)
+                    .filter(|candidate| i64::try_from(*candidate).is_ok())
+                else {
                     return Ok(Self::RawOnly {
                         start_incl: Some(start_unix_ms),
                         end_incl: None,

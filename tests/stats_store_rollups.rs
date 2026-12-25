@@ -1746,3 +1746,188 @@ fn query_sessions_constrains_provider_model_and_role_filters_to_time_range() {
         0
     );
 }
+
+#[test]
+fn url_userinfo_redaction_stops_at_json_csv_html_and_markdown_delimiters() {
+    use oms_stats::{REDACTED_MARKER, redact_secrets};
+
+    // Slashless URL before a JSON quote must not consume the subsequent credentialed URL.
+    let json_payload = r#"{"endpoint":"https://api.example.com","proxy":"https://alice:hunter2@proxy.internal/v1"}"#;
+    let redacted_json = redact_secrets(json_payload);
+    assert_eq!(
+        redacted_json,
+        r#"{"endpoint":"https://api.example.com","proxy":"https://[REDACTED]@proxy.internal/v1"}"#
+    );
+    assert!(!redacted_json.contains("hunter2"));
+    assert_eq!(redact_secrets(&redacted_json), redacted_json);
+
+    // Comma/semicolon/HTML/Markdown-delimited slashless URLs must neither bypass redaction of a
+    // following URL nor corrupt an unrelated email address.
+    let csv_pair = "https://api.example.com,https://bob:CsvSecret99@db.internal:5432/prod";
+    let redacted_csv = redact_secrets(csv_pair);
+    assert_eq!(
+        redacted_csv,
+        "https://api.example.com,https://[REDACTED]@db.internal:5432/prod"
+    );
+    assert!(!redacted_csv.contains("CsvSecret99"));
+    assert_eq!(redact_secrets(&redacted_csv), redacted_csv);
+
+    let url_and_email = "origin=https://api.example.com,contact=admin@example.com";
+    assert_eq!(redact_secrets(url_and_email), url_and_email);
+
+    let markdown_pair = "[docs](https://docs.example.com) `<https://svc:MdSecret88@[::1]:8443/v1>`";
+    let redacted_md = redact_secrets(markdown_pair);
+    assert!(!redacted_md.contains("MdSecret88"));
+    assert!(redacted_md.contains(REDACTED_MARKER));
+    assert!(redacted_md.contains("https://docs.example.com"));
+    assert_eq!(redact_secrets(&redacted_md), redacted_md);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_refuses_symlinked_ancestors_and_world_writable_non_shared_parent_directories() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = TempDir::new().unwrap();
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir(&outside_dir).unwrap();
+    let existing_sub = outside_dir.join("existing-sub");
+    std::fs::create_dir(&existing_sub).unwrap();
+
+    let linked_ancestor = temp.path().join("linked-ancestor");
+    symlink(&outside_dir, &linked_ancestor).unwrap();
+
+    // Missing nested child beneath a symlinked ancestor must fail closed without creating dirs.
+    let missing_nested = linked_ancestor.join("new-sub").join("stats.db");
+    assert!(matches!(
+        StatsStore::open(&missing_nested),
+        Err(StatsError::SecurityBoundary(_))
+    ));
+    assert!(!outside_dir.join("new-sub").exists());
+
+    // Existing subdirectory beneath a symlinked ancestor must also fail closed.
+    let existing_nested = linked_ancestor.join("existing-sub").join("stats.db");
+    assert!(matches!(
+        StatsStore::open(&existing_nested),
+        Err(StatsError::SecurityBoundary(_))
+    ));
+    assert!(!existing_sub.join("stats.db").exists());
+
+    // World-writable non-shared existing parent directory fails closed.
+    let world_writable = temp.path().join("world-writable");
+    std::fs::create_dir(&world_writable).unwrap();
+    std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        StatsStore::open(world_writable.join("stats.db")),
+        Err(StatsError::SecurityBoundary(_))
+    ));
+
+    // Positive control: nested missing directories under a trusted parent are created privately.
+    let private_nested = temp.path().join("fresh-a").join("fresh-b").join("stats.db");
+    let store = StatsStore::open(&private_nested).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(temp.path().join("fresh-a"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(temp.path().join("fresh-a").join("fresh-b"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn extreme_i64_max_timestamps_refresh_rollups_and_query_without_overflow() {
+    let store = StatsStore::open_in_memory().unwrap();
+    let max_i64_u64 = u64::try_from(i64::MAX).unwrap();
+    let top_hour_start = (max_i64_u64 / HOUR_MS) * HOUR_MS;
+
+    let turn_start = sample_turn(
+        501,
+        "extreme-start",
+        "/work/extreme",
+        "openai",
+        "gpt-4o",
+        top_hour_start,
+        TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+        },
+    );
+    let turn_max = sample_turn(
+        501,
+        "extreme-max",
+        "/work/extreme",
+        "openai",
+        "gpt-4o",
+        max_i64_u64,
+        TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 300,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+        },
+    );
+    store.record_turns(&[turn_start, turn_max]).unwrap();
+
+    let tool = ToolCallRecord {
+        call_id: LogicalCallId::new(1),
+        session_id: SessionId::new(501),
+        turn_id: TurnId::new(1),
+        record_id: StatsRecordId::new("extreme-max").unwrap(),
+        project: ProjectKey::new("/work/extreme").unwrap(),
+        provider: ProviderKey::new("openai").unwrap(),
+        model: ModelKey::new("gpt-4o").unwrap(),
+        tool_name: ToolName::new("read").unwrap(),
+        timestamp_unix_ms: max_i64_u64,
+        duration_ms: 25,
+        args_bytes: 32,
+        result_bytes: 64,
+        succeeded: true,
+        error_code: None,
+    };
+    store.record_tool_call(&tool).unwrap();
+
+    let report = store.refresh_rollups().unwrap();
+    assert_eq!(report.refreshed_hours, 1);
+    assert_eq!(report.refreshed_sessions, 1);
+    assert_eq!(store.pending_dirty_hours().unwrap(), 0);
+
+    let overall = store.query_overall(&StatsFilter::default()).unwrap();
+    assert_eq!(overall.turn_count, 2);
+    assert_eq!(overall.input_tokens, 3_000);
+    assert_eq!(overall.first_timestamp_unix_ms, Some(top_hour_start));
+    assert_eq!(overall.last_timestamp_unix_ms, Some(max_i64_u64));
+
+    let since_max = store
+        .query_overall(&StatsFilter {
+            time_range: TimeRange::Since {
+                start_unix_ms: max_i64_u64,
+            },
+            ..StatsFilter::default()
+        })
+        .unwrap();
+    assert_eq!(since_max.turn_count, 1);
+    assert_eq!(since_max.input_tokens, 2_000);
+
+    let tools = store.query_by_tool(&StatsFilter::default()).unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].call_count, 1);
+
+    let hourly = store
+        .query_time_series(&StatsFilter::default(), TimeGranularity::Hourly)
+        .unwrap();
+    assert_eq!(hourly.len(), 1);
+    assert_eq!(hourly[0].bucket_start_unix_ms, top_hour_start);
+    assert_eq!(hourly[0].usage.turn_count, 2);
+}

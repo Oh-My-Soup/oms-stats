@@ -25,12 +25,12 @@ pub(crate) fn refresh_dirty_rollups_tx(
         collected
     };
 
+    let hour_span_inclusive = i64::try_from(HOUR_MS.saturating_sub(1)).unwrap_or(3_599_999);
+
     for &bucket_ms in &dirty_hours {
-        let bucket_end = bucket_ms
-            .checked_add(i64::try_from(HOUR_MS).unwrap_or(3_600_000))
-            .ok_or(StatsError::NumericOverflow {
-                context: "hourly rollup bucket end",
-            })?;
+        let bucket_end_inclusive = bucket_ms
+            .checked_add(hour_span_inclusive)
+            .unwrap_or(i64::MAX);
 
         tx.execute(
             "DELETE FROM hourly_turn_rollups WHERE bucket_ms = ?1",
@@ -86,9 +86,9 @@ pub(crate) fn refresh_dirty_rollups_tx(
                 MIN(timestamp_unix_ms) AS first_ts_ms,
                 MAX(timestamp_unix_ms) AS last_ts_ms
             FROM turns
-            WHERE timestamp_unix_ms >= ?1 AND timestamp_unix_ms < ?2
+            WHERE timestamp_unix_ms >= ?1 AND timestamp_unix_ms <= ?2
             GROUP BY project, provider, model, agent_role",
-            params![bucket_ms, bucket_end],
+            params![bucket_ms, bucket_end_inclusive],
         )
         .map_err(|err| StatsError::from_sqlite(&err))?;
 
@@ -118,9 +118,9 @@ pub(crate) fn refresh_dirty_rollups_tx(
                 SUM(result_bytes) AS result_bytes,
                 MAX(timestamp_unix_ms) AS last_used_ms
             FROM tool_calls
-            WHERE timestamp_unix_ms >= ?1 AND timestamp_unix_ms < ?2
+            WHERE timestamp_unix_ms >= ?1 AND timestamp_unix_ms <= ?2
             GROUP BY project, provider, model, tool_name",
-            params![bucket_ms, bucket_end],
+            params![bucket_ms, bucket_end_inclusive],
         )
         .map_err(|err| StatsError::from_sqlite(&err))?;
 

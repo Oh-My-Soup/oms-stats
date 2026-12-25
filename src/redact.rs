@@ -142,15 +142,20 @@ fn redact_url_userinfo(input: &str) -> String {
         out.push_str(before_scheme);
         let after_scheme = rest.get(scheme_pos + 3..).unwrap_or_default();
 
-        // Authority runs until '/', '?', '#', or whitespace.
+        // Authority runs until '/', '?', '#', whitespace, or enclosing quote/JSON/punctuation
+        // delimiters so a slashless URL never consumes a subsequent URL or email address.
         let authority_end = after_scheme
-            .find(|ch: char| ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace())
+            .find(is_url_authority_delimiter)
             .unwrap_or(after_scheme.len());
         let authority = after_scheme.get(..authority_end).unwrap_or_default();
 
         if let Some(at_pos) = authority.rfind('@') {
-            out.push_str(REDACTED_MARKER);
-            out.push_str(authority.get(at_pos..).unwrap_or_default());
+            if at_pos > 0 {
+                out.push_str(REDACTED_MARKER);
+                out.push_str(authority.get(at_pos..).unwrap_or_default());
+            } else {
+                out.push_str(authority);
+            }
         } else {
             out.push_str(authority);
         }
@@ -159,6 +164,14 @@ fn redact_url_userinfo(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+const fn is_url_authority_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '/' | '?' | '#' | '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '\\' | '`'
+        )
 }
 
 /// Redact values following sensitive key patterns such as `api_key=...`, `OPENAI_API_KEY=...`,
